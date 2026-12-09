@@ -6,7 +6,7 @@ import {
   Network,
 } from "@caravan/bitcoin";
 import TrezorConnect from "@trezor/connect-web";
-import { ECPair, payments } from "bitcoinjs-lib";
+import { ECPair, payments } from "bitcoinjs-lib-v5";
 
 import { PENDING, ACTIVE, INFO, ERROR } from "./interaction";
 import {

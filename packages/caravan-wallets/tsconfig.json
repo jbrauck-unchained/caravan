@@ -7,8 +7,9 @@
     "module": "esnext",
     // Target latest version of ECMAScript.
     "target": "esnext",
-    // Search under node_modules for non-relative imports.
-    "moduleResolution": "node",
+    // Resolve packages like a bundler, honoring package.json "exports"
+    // (needed for the ESM-only Ledger DMK packages).
+    "moduleResolution": "bundler",
     // Process & infer types from .js files.
     "allowJs": true,
     // Enable strictest settings like strictNullChecks & noImplicitAny.

@@ -1,18 +1,73 @@
-import { TEST_FIXTURES, ROOT_FINGERPRINT, Network } from "@caravan/bitcoin";
+import {
+  ExtendedPublicKey,
+  Network,
+  TEST_FIXTURES,
+  getPsbtVersionNumber,
+} from "@caravan/bitcoin";
 import { BraidDetails, braidDetailsToWalletConfig } from "@caravan/multisig";
+import { Psbt } from "bitcoinjs-lib-v5";
 
 import { PENDING, ACTIVE, INFO, WARNING, ERROR } from "./interaction";
 import {
+  LEDGER,
+  LEDGER_V2,
   LedgerGetMetadata,
   LedgerExportPublicKey,
   LedgerExportExtendedPublicKey,
-  LedgerSignMultisigTransaction,
   LedgerSignMessage,
   LedgerRegisterWalletPolicy,
   LedgerConfirmMultisigAddress,
   LedgerV2SignMultisigTransaction,
   LedgerSignatures,
 } from "./ledger";
+import { openLedgerSession } from "./ledgerKit";
+import { LedgerError, LedgerSession, toLedgerError } from "./ledgerUtils";
+
+import {
+  ExportPublicKey,
+  SignMultisigTransaction,
+  ConfirmMultisigAddress,
+  RegisterWalletPolicy,
+} from "./index";
+
+vi.mock("./ledgerKit", () => ({ openLedgerSession: vi.fn() }));
+
+const mockedOpenLedgerSession = vi.mocked(openLedgerSession);
+
+type FakeSession = { [K in keyof LedgerSession]: any };
+
+function fakeSession(): FakeSession {
+  return {
+    deviceModel: { id: "nanoSP", productName: "Ledger Nano S Plus" },
+    ensureBitcoinApp: vi
+      .fn()
+      .mockResolvedValue({ name: "Bitcoin Test", version: "2.4.1" }),
+    getAppAndVersion: vi
+      .fn()
+      .mockResolvedValue({ name: "Bitcoin Test", version: "2.4.1" }),
+    sendApdu: vi.fn(),
+    getExtendedPublicKey: vi.fn(),
+    getMasterFingerprint: vi.fn().mockResolvedValue("f57ec65d"),
+    registerWallet: vi.fn(),
+    getWalletAddress: vi.fn(),
+    signPsbt: vi.fn(),
+    signMessage: vi.fn(),
+    close: vi.fn().mockResolvedValue(null),
+  };
+}
+
+let session: FakeSession;
+
+beforeEach(() => {
+  session = fakeSession();
+  mockedOpenLedgerSession.mockReset();
+  mockedOpenLedgerSession.mockResolvedValue(session as LedgerSession);
+});
+
+function expectOneSession() {
+  expect(mockedOpenLedgerSession).toHaveBeenCalledTimes(1);
+  expect(session.close).toHaveBeenCalledTimes(1);
+}
 
 function itHasStandardMessages(interactionBuilder) {
   it("has a message about ensuring your device is plugged in", () => {
@@ -22,6 +77,17 @@ function itHasStandardMessages(interactionBuilder) {
         level: INFO,
         code: "device.setup",
         text: "plug in and unlock",
+      })
+    ).toBe(true);
+  });
+
+  it("has a message about selecting the device in the browser", () => {
+    expect(
+      interactionBuilder().hasMessagesFor({
+        state: PENDING,
+        level: INFO,
+        code: "ledger.device.select",
+        text: "select your Ledger",
       })
     ).toBe(true);
   });
@@ -90,17 +156,19 @@ describe("ledger", () => {
       return new LedgerGetMetadata();
     }
 
+    // Raw response of the dashboard GET VERSION command for a Nano S
+    const RESPONSE = [
+      49, 16, 0, 3, 5, 49, 46, 52, 46, 50, 4, 166, 0, 0, 0, 4, 49, 46, 54, 0,
+      32, 52, 200, 225, 237, 153, 74, 68, 110, 247, 12, 155, 37, 109, 138, 110,
+      1, 235, 148, 154, 186, 75, 24, 185, 249, 163, 155, 127, 56, 120, 37, 49,
+      3, 144, 0,
+    ];
+
     itHasDashboardMessages(interactionBuilder);
 
     describe("parseMetadata", () => {
       it("successfully parses metadata", () => {
-        const response = [
-          49, 16, 0, 3, 5, 49, 46, 52, 46, 50, 4, 166, 0, 0, 0, 4, 49, 46, 54,
-          0, 32, 52, 200, 225, 237, 153, 74, 68, 110, 247, 12, 155, 37, 109,
-          138, 110, 1, 235, 148, 154, 186, 75, 24, 185, 249, 163, 155, 127, 56,
-          120, 37, 49, 3, 144, 0,
-        ];
-        const metadata = interactionBuilder().parseMetadata(response);
+        const metadata = interactionBuilder().parseMetadata(RESPONSE);
         expect(metadata).toBeTruthy();
         expect(metadata.spec).toEqual("Nano S v1.4.2 (MCU v1.6)");
         expect(metadata.model).toEqual("Nano S");
@@ -123,12 +191,49 @@ describe("ledger", () => {
         expect(console.error).toHaveBeenCalled();
       });
     });
+
+    describe("run", () => {
+      it("reads the OS version and names the model from the DMK", async () => {
+        session.sendApdu.mockResolvedValue({
+          data: Uint8Array.from(RESPONSE.slice(0, -2)),
+          statusCode: Uint8Array.from([0x90, 0x00]),
+        });
+        const metadata = await interactionBuilder().run();
+        expect(session.sendApdu).toHaveBeenCalledWith(
+          Uint8Array.from([0xe0, 0x01, 0x00, 0x00, 0x00])
+        );
+        expect(metadata.model).toEqual("Nano S Plus");
+        expect(metadata.spec).toEqual("Nano S Plus v1.4.2 (MCU v1.6)");
+        expect(metadata.version.string).toEqual("1.4.2");
+        expect(session.ensureBitcoinApp).not.toHaveBeenCalled();
+        expectOneSession();
+      });
+
+      it("asks for the dashboard when an app is open", async () => {
+        session.sendApdu.mockResolvedValue({
+          data: new Uint8Array(),
+          statusCode: Uint8Array.from([0x6e, 0x00]),
+        });
+        await expect(interactionBuilder().run()).rejects.toMatchObject({
+          tag: "LedgerNotInDashboard",
+          message: expect.stringMatching(/dashboard/),
+        });
+        expectOneSession();
+      });
+    });
   });
 
   describe("LedgerExportPublicKey", () => {
-    function interactionBuilder(bip32Path?: string) {
+    const XPUB = TEST_FIXTURES.braids[0].extendedPublicKeys[0].base58String;
+
+    function interactionBuilder(
+      bip32Path = "m/45'/0'/0'/0/0",
+      includeXFP = false
+    ) {
       return new LedgerExportPublicKey({
-        bip32Path: bip32Path || "m/45'/0'/0'/0/0",
+        bip32Path,
+        network: Network.TESTNET,
+        includeXFP,
       });
     }
 
@@ -154,19 +259,6 @@ describe("ledger", () => {
       it("throws and logs an error when the public key can't be compressed", () => {
         console.error = vi.fn();
         expect(() => {
-          interactionBuilder().parsePublicKey();
-        }).toThrow(/received no public key/i);
-        // TODO: this is broken in @caravan/bitcoin
-        // the underlying function call should fail when not
-        // given a valid hex string, instead it's just converting
-        // to an empty string which can still convert
-        // expect(() => {
-        //   interactionBuilder().parsePublicKey("foobar");
-        // }).toThrow(/unable to compress/i);
-        // expect(() => {
-        //   interactionBuilder().parsePublicKey("");
-        // }).toThrow(/unable to compress/i);
-        expect(() => {
           // @ts-expect-error for a test
           interactionBuilder().parsePublicKey(1);
         }).toThrow(/unable to compress/i);
@@ -183,14 +275,336 @@ describe("ledger", () => {
         );
       });
     });
+
+    describe("run", () => {
+      it("returns the public key of the xpub shown on the device", async () => {
+        session.getExtendedPublicKey.mockResolvedValue(XPUB);
+        const publicKey = await interactionBuilder().run();
+        expect(session.ensureBitcoinApp).toHaveBeenCalledWith(Network.TESTNET);
+        expect(session.getExtendedPublicKey).toHaveBeenCalledWith(
+          "m/45'/0'/0'/0/0",
+          { checkOnDevice: true }
+        );
+        expect(publicKey).toEqual(ExtendedPublicKey.fromBase58(XPUB).pubkey);
+        expectOneSession();
+      });
+
+      it("includes the root fingerprint in the same session", async () => {
+        session.getExtendedPublicKey.mockResolvedValue(XPUB);
+        const result = await interactionBuilder("m/45'/0'/0'/0/0", true).run();
+        expect(result).toEqual({
+          rootFingerprint: "f57ec65d",
+          publicKey: ExtendedPublicKey.fromBase58(XPUB).pubkey,
+        });
+        expectOneSession();
+      });
+    });
   });
 
-  describe("LedgerSignMultisigTransaction", () => {
+  describe("LedgerExportExtendedPublicKey", () => {
+    function interactionBuilder(bip32Path?: string) {
+      return new LedgerExportExtendedPublicKey({
+        bip32Path: bip32Path || "m/48'/1'/0'/2'",
+        network: Network.TESTNET,
+        includeXFP: true,
+      });
+    }
+
+    itHasAppMessages(interactionBuilder);
+
+    it("returns the xpub and root fingerprint from one session", async () => {
+      session.getExtendedPublicKey.mockResolvedValue("tpubXYZ");
+      const result = await interactionBuilder().run();
+      expect(result).toEqual({ xpub: "tpubXYZ", rootFingerprint: "f57ec65d" });
+      expect(session.ensureBitcoinApp).toHaveBeenCalledWith(Network.TESTNET);
+      expect(session.getExtendedPublicKey).toHaveBeenCalledWith(
+        "m/48'/1'/0'/2'",
+        { checkOnDevice: true }
+      );
+      expectOneSession();
+    });
+
+    it("closes the session when the device returns an error", async () => {
+      session.getExtendedPublicKey.mockRejectedValue(
+        toLedgerError({ _tag: "BtcAppCommandError", errorCode: "6985" })
+      );
+      const error = await interactionBuilder()
+        .run()
+        .catch((e) => e);
+      expect(error).toBeInstanceOf(LedgerError);
+      expect(error.message).toMatch(/rejected/);
+      expectOneSession();
+    });
+
+    it("propagates connection errors without a session to close", async () => {
+      mockedOpenLedgerSession.mockRejectedValue(
+        toLedgerError({ _tag: "NoAccessibleDeviceError" })
+      );
+      await expect(interactionBuilder().run()).rejects.toThrow(
+        /select it in your browser/
+      );
+      expect(session.close).not.toHaveBeenCalled();
+    });
+
+    it("forwards device prompts to onDeviceInteraction", async () => {
+      session.getExtendedPublicKey.mockResolvedValue("tpubXYZ");
+      const interaction = interactionBuilder();
+      interaction.onDeviceInteraction = vi.fn();
+      await interaction.run();
+      const { onInteraction } = mockedOpenLedgerSession.mock.calls[0][0]!;
+      onInteraction!("verify-address", "step");
+      expect(interaction.onDeviceInteraction).toHaveBeenCalledWith(
+        "verify-address",
+        "step"
+      );
+    });
+  });
+
+  describe("LedgerSignMessage", () => {
+    const FIXTURE = TEST_FIXTURES.multisigs[0];
+    const EXPECTED_PUBKEY = FIXTURE.publicKey;
+    const PATH = FIXTURE.bip32Path;
+    const MESSAGE = FIXTURE.signedMessages.message;
+
+    // Decode the BIP-137 fixture into the {v, r, s} shape the DMK returns:
+    // `v` is the header byte the Bitcoin app produces (27 + 4 + recid) and
+    // r/s are 0x-prefixed hex.
+    const FIXTURE_SIG_BYTES = Buffer.from(
+      FIXTURE.signedMessages.bip137,
+      "base64"
+    );
+    const RECID = FIXTURE_SIG_BYTES[0] - 39;
+    const FIXTURE_R_HEX = FIXTURE_SIG_BYTES.subarray(1, 33).toString("hex");
+    const FIXTURE_S_HEX = FIXTURE_SIG_BYTES.subarray(33, 65).toString("hex");
+
+    function interactionBuilder(bip32Path = PATH, message = MESSAGE) {
+      return new LedgerSignMessage({
+        bip32Path,
+        message,
+        pubkey: EXPECTED_PUBKEY,
+        network: Network.TESTNET,
+      });
+    }
+
+    itHasAppMessages(interactionBuilder);
+
+    it("constructor adds error message on invalid bip32path", () => {
+      expect(
+        interactionBuilder("m/foo").hasMessagesFor({
+          state: PENDING,
+          level: ERROR,
+          code: "ledger.bip32_path.path_error",
+        })
+      ).toBe(true);
+    });
+
+    it("normalizes the device signature into BIP-137 base64", async () => {
+      session.signMessage.mockResolvedValue({
+        v: 31 + RECID,
+        r: `0x${FIXTURE_R_HEX}`,
+        s: `0x${FIXTURE_S_HEX}`,
+      });
+
+      const entry = await interactionBuilder().run();
+
+      expect(session.ensureBitcoinApp).toHaveBeenCalledWith(Network.TESTNET);
+      expect(session.signMessage).toHaveBeenCalledWith(PATH, MESSAGE);
+      expect(entry).toEqual({
+        bip32Path: PATH,
+        pubkey: EXPECTED_PUBKEY,
+        signature: FIXTURE.signedMessages.bip137,
+      });
+      expectOneSession();
+    });
+
+    it("throws MalformedResponse if the device returns a non-verifying sig", async () => {
+      session.signMessage.mockResolvedValue({
+        v: 31,
+        r: "00".repeat(32),
+        s: "00".repeat(32),
+      });
+
+      await expect(interactionBuilder().run()).rejects.toMatchObject({
+        kind: "MalformedResponse",
+        keystore: "ledger",
+      });
+      expectOneSession();
+    });
+
+    it("wraps a rejection on the device (0x6985) as DeviceRejected", async () => {
+      session.signMessage.mockRejectedValue(
+        toLedgerError({ _tag: "BtcAppCommandError", errorCode: "6985" })
+      );
+
+      await expect(interactionBuilder().run()).rejects.toMatchObject({
+        kind: "DeviceRejected",
+        keystore: "ledger",
+      });
+    });
+
+    it("wraps other device errors as TransportError", async () => {
+      session.signMessage.mockRejectedValue(
+        toLedgerError({ _tag: "DeviceDisconnectedWhileSendingError" })
+      );
+
+      await expect(interactionBuilder().run()).rejects.toMatchObject({
+        kind: "TransportError",
+      });
+    });
+  });
+
+  const braidWalletConfig = () =>
+    braidDetailsToWalletConfig(
+      (<unknown>TEST_FIXTURES.braids[0]) as BraidDetails
+    );
+
+  describe("LedgerRegisterWalletPolicy", () => {
+    function interactionBuilder(
+      policyHmac?: string,
+      verify?: boolean,
+      walletConfig = braidWalletConfig()
+    ) {
+      return new LedgerRegisterWalletPolicy({
+        ...walletConfig,
+        policyHmac,
+        verify,
+      });
+    }
+
+    itHasAppMessages(interactionBuilder);
+
+    it("returns an existing policyHmac without touching the device", async () => {
+      const interaction = interactionBuilder("deadbeef", false);
+      expect(await interaction.run()).toEqual("deadbeef");
+      expect(mockedOpenLedgerSession).not.toHaveBeenCalled();
+    });
+
+    it("registers the wallet policy on the device", async () => {
+      session.registerWallet.mockResolvedValue("deadbeef");
+      const interaction = interactionBuilder();
+      const result = await interaction.run();
+      expect(session.ensureBitcoinApp).toHaveBeenCalledWith(
+        interaction.network
+      );
+      expect(session.registerWallet).toHaveBeenCalledWith(
+        interaction.walletPolicy.toLedgerPolicy()
+      );
+      expect(result).toEqual("deadbeef");
+      expect(interaction.POLICY_HMAC).toEqual("deadbeef");
+      expectOneSession();
+    });
+
+    it("verifies against a registration mismatch", async () => {
+      console.error = vi.fn();
+      session.registerWallet.mockResolvedValue("deadbeef");
+      const result = await interactionBuilder("beef", true).run();
+      // returns the correct registration value but console errors
+      // that there was a mismatch
+      expect(console.error).toHaveBeenCalled();
+      expect(result).toEqual("deadbeef");
+    });
+
+    it("exposes the root fingerprint", async () => {
+      expect(await interactionBuilder().getXfp()).toEqual("f57ec65d");
+      expectOneSession();
+    });
+  });
+
+  describe("LedgerConfirmMultisigAddress", () => {
+    const multisig = TEST_FIXTURES.multisigs[0];
+
+    function interactionBuilder(
+      policyHmac?: string,
+      bip32Path = multisig.bip32Path
+    ) {
+      return new LedgerConfirmMultisigAddress({
+        policyHmac,
+        expected: multisig.address,
+        bip32Path,
+        ...braidDetailsToWalletConfig(
+          (<unknown>multisig.braidDetails) as BraidDetails
+        ),
+      });
+    }
+
+    itHasAppMessages(interactionBuilder);
+
+    it("registers the policy if needed, then shows the address, in one session", async () => {
+      session.registerWallet.mockResolvedValue("deadbeef");
+      session.getWalletAddress.mockResolvedValue("payme");
+      const interaction = interactionBuilder();
+      const address = await interaction.run();
+      expect(session.registerWallet).toHaveBeenCalled();
+      expect(session.getWalletAddress).toHaveBeenCalledWith(
+        interaction.walletPolicy.toLedgerPolicy(),
+        "deadbeef",
+        0,
+        { change: false, checkOnDevice: true }
+      );
+      expect(address).toEqual("payme");
+      expectOneSession();
+    });
+
+    it("uses an existing registration", async () => {
+      session.getWalletAddress.mockResolvedValue("payme");
+      await interactionBuilder(multisig.policyHmac).run();
+      expect(session.registerWallet).not.toHaveBeenCalled();
+      expect(session.getWalletAddress.mock.calls[0][1]).toEqual(
+        multisig.policyHmac
+      );
+    });
+
+    it("derives change and address index from the path", () => {
+      const interaction = interactionBuilder(
+        multisig.policyHmac,
+        "m/45'/1'/100'/1/5"
+      );
+      expect(interaction.braidIndex).toEqual(1);
+      expect(interaction.addressIndex).toEqual(5);
+      expect(interaction.bip32Path).toEqual("m/45'/1'/100'/1/5");
+    });
+
+    it("requests the change address for braid 1", async () => {
+      session.getWalletAddress.mockResolvedValue("payme");
+      await interactionBuilder(multisig.policyHmac, "m/45'/1'/100'/1/5").run();
+      expect(session.getWalletAddress.mock.calls[0].slice(2)).toEqual([
+        5,
+        { change: true, checkOnDevice: true },
+      ]);
+    });
+
+    it("rejects paths that aren't on a braid", () => {
+      expect(() =>
+        interactionBuilder(multisig.policyHmac, "m/45'/1'/100'/2/5")
+      ).toThrow(/Invalid braid index/);
+    });
+  });
+
+  describe("LedgerV2SignMultisigTransaction", () => {
     TEST_FIXTURES.transactions.forEach((fixture) => {
       describe(`for a transaction which ${fixture.description}`, () => {
-        function interactionBuilder() {
-          return new LedgerSignMultisigTransaction(fixture);
+        function interactionBuilder(
+          policyHmac: string | undefined = fixture.policyHmac,
+          returnSignatureArray = true,
+          progressCallback?: () => void
+        ) {
+          return new LedgerV2SignMultisigTransaction({
+            ...braidDetailsToWalletConfig(fixture.braidDetails),
+            policyHmac,
+            psbt: fixture.psbt,
+            progressCallback,
+            returnSignatureArray,
+          });
         }
+
+        // the fixture's signatures, one per input, in input order
+        const signatures: LedgerSignatures[] = fixture.signature.map(
+          (signature, inputIndex) => ({
+            inputIndex,
+            pubkey: Buffer.from(fixture.publicKeys[inputIndex], "hex"),
+            signature: Buffer.from(signature, "hex"),
+          })
+        );
 
         itHasAppMessages(interactionBuilder);
 
@@ -210,61 +624,16 @@ describe("ledger", () => {
           );
         });
 
-        if (fixture.segwit) {
-          describe("a message about approving the transaction", () => {
-            it("for version <1.6.0", () => {
-              const interaction = interactionBuilder();
-              const message = interaction.messageFor({
-                state: ACTIVE,
-                level: INFO,
-                version: "<1.6.0",
-                code: "ledger.sign",
-              });
-              expect(message).not.toBe(null);
-            });
-
-            it("for version >=1.6.0", () => {
-              const interaction = interactionBuilder();
-              const message = interaction.messageFor({
-                state: ACTIVE,
-                level: INFO,
-                version: ">=1.6.0",
-                code: "ledger.sign",
-              });
-              expect(message).not.toBe(null);
-              expect(message?.messages).not.toBeUndefined();
-              expect(message?.messages?.length).toEqual(5);
-            });
+        it("has a message about approving the transaction", () => {
+          const message = interactionBuilder().messageFor({
+            state: ACTIVE,
+            level: INFO,
+            version: ">=2.1.0",
+            code: "ledger.sign",
           });
-        } else {
-          describe("a message about approving the transaction", () => {
-            it("for version <1.6.0", () => {
-              const interaction = interactionBuilder();
-              const message = interaction.messageFor({
-                state: ACTIVE,
-                level: INFO,
-                version: "<1.6.0",
-                code: "ledger.sign",
-              });
-              expect(message).not.toBe(null);
-              expect(message?.messages).not.toBeUndefined();
-              expect(message?.messages?.length).toEqual(2);
-            });
-
-            it("for version >=1.6.0", () => {
-              const interaction = interactionBuilder();
-              const message = interaction.messageFor({
-                state: ACTIVE,
-                level: INFO,
-                version: ">=1.6.0",
-                code: "ledger.sign",
-              });
-              expect(message).not.toBe(null);
-              expect(message?.messages).not.toBeUndefined();
-              expect(message?.messages?.length).toEqual(7);
-            });
-          });
-        }
+          expect(message).not.toBe(null);
+          expect(message?.messages?.length).toEqual(4);
+        });
 
         it("checks signatures include proper SIGHASH byte", () => {
           // Signature format:
@@ -285,425 +654,131 @@ describe("ledger", () => {
             ["3003foobar01"]
           );
         });
+
+        it("signs the PSBT (as v2) with the registered policy", async () => {
+          session.signPsbt.mockResolvedValue(signatures);
+          const progressCallback = vi.fn();
+          const interaction = interactionBuilder(
+            fixture.policyHmac,
+            true,
+            progressCallback
+          );
+          const sigs = await interaction.run();
+
+          expect(sigs).toStrictEqual(fixture.signature);
+          expect(session.ensureBitcoinApp).toHaveBeenCalledWith(
+            fixture.network
+          );
+          expect(session.registerWallet).not.toHaveBeenCalled();
+          const [policy, hmac, psbt] = session.signPsbt.mock.calls[0];
+          expect(policy).toEqual(interaction.walletPolicy.toLedgerPolicy());
+          expect(hmac).toEqual(fixture.policyHmac);
+          expect(getPsbtVersionNumber(psbt)).toBe(2);
+          expect(progressCallback).toHaveBeenCalledTimes(signatures.length);
+          expectOneSession();
+        });
+
+        it("adds the signatures to the PSBT", async () => {
+          session.signPsbt.mockResolvedValue(signatures);
+          const signedPsbt = await interactionBuilder(
+            fixture.policyHmac,
+            false
+          ).run();
+          const parsed = Psbt.fromBase64(signedPsbt as string);
+          parsed.data.inputs.forEach((input, index) => {
+            expect(input.partialSig?.[0].pubkey.toString("hex")).toEqual(
+              fixture.publicKeys[index]
+            );
+            expect(input.partialSig?.[0].signature.toString("hex")).toEqual(
+              fixture.signature[index]
+            );
+          });
+        });
       });
-    });
-
-    const tx = TEST_FIXTURES.transactions[0];
-    const keyDetails = {
-      xfp: ROOT_FINGERPRINT,
-      path: "m/45'/1'/100'",
-    };
-    function psbtInteractionBuilder() {
-      return new LedgerSignMultisigTransaction({
-        network: tx.network,
-        inputs: [],
-        outputs: [],
-        bip32Paths: [],
-        psbt: tx.psbt,
-        keyDetails,
-      });
-    }
-
-    itHasAppMessages(psbtInteractionBuilder);
-  });
-
-  describe("LedgerExportExtendedPublicKey", () => {
-    function interactionBuilder(bip32Path) {
-      return new LedgerExportExtendedPublicKey({
-        bip32Path: bip32Path || "m/45'/0'/0'/0/0",
-        network: Network.TESTNET,
-        includeXFP: true,
-      });
-    }
-
-    itHasAppMessages(interactionBuilder);
-  });
-
-  describe("LedgerSignMessage", () => {
-    const FIXTURE = TEST_FIXTURES.multisigs[0];
-    const EXPECTED_PUBKEY = FIXTURE.publicKey;
-    const PATH = FIXTURE.bip32Path;
-    const MESSAGE = FIXTURE.signedMessages.message;
-
-    // Decode the BIP-137 fixture into the {v, r, s} shape Ledger's legacy
-    // Btc app returns. The fixture's header byte is in the P2WPKH range
-    // (39+v), which is also what normalizeLedgerSignature produces — so
-    // the normalized output byte-matches the fixture exactly.
-    const FIXTURE_SIG_BYTES = Buffer.from(
-      FIXTURE.signedMessages.bip137,
-      "base64"
-    );
-    const FIXTURE_V = FIXTURE_SIG_BYTES[0] - 39;
-    const FIXTURE_R_HEX = FIXTURE_SIG_BYTES.subarray(1, 33).toString("hex");
-    const FIXTURE_S_HEX = FIXTURE_SIG_BYTES.subarray(33, 65).toString("hex");
-
-    function interactionBuilder(bip32Path = PATH, message = MESSAGE) {
-      return new LedgerSignMessage({
-        bip32Path,
-        message,
-        pubkey: EXPECTED_PUBKEY,
-      });
-    }
-
-    function mountLedgerApp(
-      interaction: LedgerSignMessage,
-      mockApp: { signMessage: ReturnType<typeof vi.fn> },
-      { isLegacy }: { isLegacy: boolean }
-    ) {
-      vi.spyOn(interaction, "isAppSupported").mockResolvedValue(true);
-      vi.spyOn(interaction, "isLegacyApp").mockResolvedValue(isLegacy);
-      vi.spyOn(interaction, "withApp").mockImplementation((callback: any) =>
-        callback(mockApp, {
-          setExchangeTimeout: () => {},
-          close: () => {},
-        })
-      );
-    }
-
-    itHasAppMessages(interactionBuilder);
-
-    it("constructor adds error message on invalid bip32path", () => {
-      expect(
-        interactionBuilder("m/foo").hasMessagesFor({
-          state: PENDING,
-          level: ERROR,
-          code: "ledger.bip32_path.path_error",
-        })
-      ).toBe(true);
-    });
-
-    it("legacy Bitcoin app: run() normalizes {v,r,s} into BIP-137 base64 wrapped in SignMessageResult", async () => {
-      const interaction = interactionBuilder();
-      const mockApp = {
-        signMessage: vi.fn().mockResolvedValue({
-          v: FIXTURE_V,
-          r: FIXTURE_R_HEX,
-          s: FIXTURE_S_HEX,
-        }),
-      };
-      mountLedgerApp(interaction, mockApp, { isLegacy: true });
-
-      const entry = await interaction.run();
-
-      expect(mockApp.signMessage).toHaveBeenCalledWith(
-        PATH,
-        Buffer.from(MESSAGE, "utf8").toString("hex")
-      );
-      expect(entry).toEqual({
-        bip32Path: PATH,
-        pubkey: EXPECTED_PUBKEY,
-        signature: FIXTURE.signedMessages.bip137,
-      });
-    });
-
-    it("legacy Bitcoin app: pads r and s to 32 bytes when SDK strips leading zeros", async () => {
-      const interaction = interactionBuilder();
-      // simulate a leading-zero strip: shave the first hex char off r
-      const stripped = FIXTURE_R_HEX.replace(/^0/, "");
-      // only run this case if the fixture's r actually has a leading
-      // zero to strip; otherwise the test isn't meaningful
-      if (stripped.length === FIXTURE_R_HEX.length) {
-        return;
-      }
-      const mockApp = {
-        signMessage: vi.fn().mockResolvedValue({
-          v: FIXTURE_V,
-          r: stripped,
-          s: FIXTURE_S_HEX,
-        }),
-      };
-      mountLedgerApp(interaction, mockApp, { isLegacy: true });
-      const entry = await interaction.run();
-      expect(entry.signature).toBe(FIXTURE.signedMessages.bip137);
-    });
-
-    it("throws MalformedResponse if the device returns a non-verifying sig", async () => {
-      const interaction = interactionBuilder();
-      const mockApp = {
-        signMessage: vi.fn().mockResolvedValue({
-          v: 0,
-          r: "00".repeat(32),
-          s: "00".repeat(32),
-        }),
-      };
-      mountLedgerApp(interaction, mockApp, { isLegacy: true });
-
-      await expect(interaction.run()).rejects.toMatchObject({
-        kind: "MalformedResponse",
-        keystore: "ledger",
-      });
-    });
-
-    it("legacy Bitcoin app: SDK statusCode 0x6985 wraps as DeviceRejected", async () => {
-      const interaction = interactionBuilder();
-      mountLedgerApp(
-        interaction,
-        {
-          signMessage: vi.fn().mockRejectedValue(
-            Object.assign(new Error("CONDITIONS_OF_USE_NOT_SATISFIED"), {
-              statusCode: 0x6985,
-            })
-          ),
-        },
-        { isLegacy: true }
-      );
-
-      await expect(interaction.run()).rejects.toMatchObject({
-        kind: "DeviceRejected",
-        keystore: "ledger",
-      });
-    });
-
-    it("legacy Bitcoin app: unrelated SDK errors wrap as TransportError", async () => {
-      const interaction = interactionBuilder();
-      mountLedgerApp(
-        interaction,
-        { signMessage: vi.fn().mockRejectedValue(new Error("USB disconnected")) },
-        { isLegacy: true }
-      );
-
-      await expect(interaction.run()).rejects.toMatchObject({
-        kind: "TransportError",
-      });
-    });
-
-    it("v2 Bitcoin app: run() uses AppClient.signMessage(message, path) and passes through base64", async () => {
-      const interaction = interactionBuilder();
-      const mockApp = {
-        signMessage: vi.fn().mockResolvedValue(FIXTURE.signedMessages.bip137),
-      };
-      mountLedgerApp(interaction, mockApp, { isLegacy: false });
-
-      const entry = await interaction.run();
-
-      expect(mockApp.signMessage).toHaveBeenCalledWith(
-        Buffer.from(MESSAGE, "utf8"),
-        PATH
-      );
-      expect(entry).toEqual({
-        bip32Path: PATH,
-        pubkey: EXPECTED_PUBKEY,
-        signature: FIXTURE.signedMessages.bip137,
-      });
-    });
-
-    it("v2 Bitcoin app: SDK errors also wrap as MessageSigningError", async () => {
-      const interaction = interactionBuilder();
-      mountLedgerApp(
-        interaction,
-        {
-          signMessage: vi.fn().mockRejectedValue(
-            Object.assign(new Error("user rejected"), { statusCode: 0x6985 })
-          ),
-        },
-        { isLegacy: false }
-      );
-
-      await expect(interaction.run()).rejects.toMatchObject({
-        kind: "DeviceRejected",
-      });
-    });
-  });
-
-  function getMockedApp() {
-    const mockApp = {
-      registerWallet: vi.fn(),
-      getWalletAddress: vi.fn(),
-      signPsbt: vi.fn(),
-      getMasterFingerprint: vi.fn(),
-    };
-
-    const mockWithApp = vi.fn().mockImplementation((callback) => {
-      return callback(mockApp);
-    });
-    return [mockApp, mockWithApp];
-  }
-
-  function addInteractionMocks(interaction, mockWithApp) {
-    vi
-      .spyOn(interaction, "isAppSupported")
-      .mockReturnValue(Promise.resolve(true));
-    vi.spyOn(interaction, "withApp").mockImplementation(mockWithApp);
-    vi
-      .spyOn(interaction, "withTransport")
-      .mockImplementation(() => Promise.resolve(vi.fn));
-  }
-
-  describe("LedgerRegisterWalletPolicy", () => {
-    let mockApp, mockWithApp;
-
-    beforeEach(() => {
-      const [app, withApp] = getMockedApp();
-      mockWithApp = withApp;
-      mockApp = app;
-    });
-
-    afterEach(() => {
-      vi.resetAllMocks();
-    });
-
-    function interactionBuilder(
-      policyHmac?: string,
-      verify?: boolean,
-      walletConfig = braidDetailsToWalletConfig(
-        (<unknown>TEST_FIXTURES.braids[0]) as BraidDetails
-      )
-    ) {
-      const interaction = new LedgerRegisterWalletPolicy({
-        ...walletConfig,
-        policyHmac,
-        verify,
-      });
-      addInteractionMocks(interaction, mockWithApp);
-      return interaction;
-    }
-
-    it("returns existing policyHmac if exists and not verifying", async () => {
-      const interaction = interactionBuilder("deadbeef", false);
-      expect(await interaction.run()).toEqual("deadbeef");
-    });
-
-    it("registers braid/wallet with ledger app", async () => {
-      const interaction = interactionBuilder();
-      const expectedHmac = Buffer.from("deadbeef");
-      mockApp.registerWallet.mockReturnValue(
-        Promise.resolve([Buffer.from("id"), expectedHmac])
-      );
-      const result = await interaction.run();
-      expect(mockApp.registerWallet).toBeCalledWith(
-        interaction.walletPolicy.toLedgerPolicy()
-      );
-      expect(result).toEqual(expectedHmac.toString("hex"));
-    });
-
-    it("verifies against a registration mismatch", async () => {
-      console.error = vi.fn();
-      const interaction = interactionBuilder("beef", true);
-      const expectedHmac = Buffer.from("deadbeef");
-      mockApp.registerWallet.mockReturnValue(
-        Promise.resolve([Buffer.from("id"), expectedHmac])
-      );
-      const result = await interaction.run();
-      // returns the correct registration value but console errors
-      // that there was a mismatch
-      expect(console.error).toHaveBeenCalled();
-      expect(result).toEqual(expectedHmac.toString("hex"));
-    });
-  });
-
-  describe("LedgerConfirmMultisigAddress", () => {
-    let mockApp, mockWithApp;
-
-    beforeEach(() => {
-      const [app, withApp] = getMockedApp();
-      mockWithApp = withApp;
-      mockApp = app;
-
-      const expectedHmac = Buffer.from("deadbeef");
-      mockApp.registerWallet.mockReturnValue(
-        Promise.resolve([Buffer.from("id"), expectedHmac])
-      );
-    });
-
-    afterEach(() => {
-      vi.resetAllMocks();
-    });
-
-    function interactionBuilder(
-      policyHmac?: string,
-      expected?: string,
-      walletConfig = braidDetailsToWalletConfig(
-        (<unknown>TEST_FIXTURES.multisigs[0].braidDetails) as BraidDetails
-      ),
-      bip32Path = TEST_FIXTURES.multisigs[0].bip32Path
-    ) {
-      const interaction = new LedgerConfirmMultisigAddress({
-        policyHmac,
-        expected,
-        bip32Path,
-        ...walletConfig,
-      });
-      addInteractionMocks(interaction, mockWithApp);
-      return interaction;
-    }
-
-    it("registers policy if none passed in and calls address method", async () => {
-      const interaction = interactionBuilder();
-      const expectedAddress = "payme";
-      mockApp.getWalletAddress.mockReturnValue(
-        Promise.resolve(expectedAddress)
-      );
-      const address = await interaction.run();
-      expect(mockApp.registerWallet).toHaveBeenCalled();
-      expect(mockApp.getWalletAddress).toHaveBeenCalledWith(
-        interaction.walletPolicy.toLedgerPolicy(),
-        Buffer.from(interaction.POLICY_HMAC, "hex"),
-        interaction.braidIndex,
-        interaction.addressIndex,
-        interaction.display
-      );
-      expect(address).toEqual(expectedAddress);
-    });
-  });
-
-  describe("LedgerV2SignMultisigTransaction", () => {
-    let expectedSigs: LedgerSignatures[], mockApp, mockWithApp;
-
-    beforeEach(() => {
-      const [app, withApp] = getMockedApp();
-      mockWithApp = withApp;
-      mockApp = app;
-      expectedSigs = [
-        [
-          0,
-          {
-            pubkey: Buffer.from(fixture.publicKeys[0], "hex"),
-            signature: Buffer.from(fixture.signature[0], "hex"),
-          },
-        ],
-      ];
-      mockApp.signPsbt.mockReturnValue(Promise.resolve(expectedSigs));
-    });
-
-    afterEach(() => {
-      vi.resetAllMocks();
     });
 
     const fixture = TEST_FIXTURES.transactions[0];
-    function interactionBuilder(
-      policyHmac = fixture.policyHmac,
-      walletConfig = braidDetailsToWalletConfig(fixture.braidDetails),
-      psbt = fixture.psbt,
-      // eslint-disable-next-line @typescript-eslint/no-empty-function
-      progressCallback = () => {}
-    ) {
-      let interaction;
-      const options = {
-        policyHmac,
-        psbt,
-        progressCallback,
-        ...walletConfig,
-      };
-      interaction = new LedgerV2SignMultisigTransaction({
-        ...options,
+
+    it("registers the wallet first when there is no HMAC, in the same session", async () => {
+      session.registerWallet.mockResolvedValue(fixture.policyHmac);
+      session.signPsbt.mockResolvedValue([]);
+      const interaction = new LedgerV2SignMultisigTransaction({
+        ...braidDetailsToWalletConfig(fixture.braidDetails),
+        psbt: fixture.psbt,
         returnSignatureArray: true,
       });
-      addInteractionMocks(interaction, mockWithApp);
-      return interaction;
-    }
+      await interaction.run();
+      expect(session.registerWallet).toHaveBeenCalled();
+      expect(session.signPsbt.mock.calls[0][1]).toEqual(fixture.policyHmac);
+      expectOneSession();
+    });
+  });
 
-    it("signs psbt", async () => {
-      const interaction = interactionBuilder();
-      const sigs = await interaction.run();
-      expect(sigs).toStrictEqual([fixture.signature[0]]);
-      // confirming that the psbt used is version 2
-      expect(interaction.psbt.PSBT_GLOBAL_VERSION).toBe(2);
-      expect(mockApp.signPsbt).toHaveBeenCalledWith(
-        interaction.psbt,
-        interaction.walletPolicy.toLedgerPolicy(),
-        interaction.policyHmac,
-        interaction.progressCallback
+  describe("factories", () => {
+    const fixture = TEST_FIXTURES.transactions[0];
+    const walletConfig = braidDetailsToWalletConfig(fixture.braidDetails);
+
+    it("ExportPublicKey passes the network to Ledger", () => {
+      const interaction = ExportPublicKey({
+        keystore: LEDGER,
+        network: Network.TESTNET,
+        bip32Path: "m/45'/1'/0'/0/0",
+        includeXFP: false,
+      });
+      expect(interaction).toBeInstanceOf(LedgerExportPublicKey);
+      expect((interaction as LedgerExportPublicKey).network).toEqual(
+        Network.TESTNET
       );
+    });
+
+    it.each([LEDGER, LEDGER_V2] as const)(
+      "SignMultisigTransaction(%s) returns the v2 signing interaction",
+      (keystore) => {
+        const interaction = SignMultisigTransaction({
+          keystore,
+          network: fixture.network,
+          psbt: fixture.psbt,
+          keyDetails: { xfp: "f57ec65d", path: "m/45'/1'/100'" },
+          walletConfig,
+          policyHmac: fixture.policyHmac,
+        });
+        expect(interaction).toBeInstanceOf(LedgerV2SignMultisigTransaction);
+      }
+    );
+
+    it("SignMultisigTransaction(LEDGER) is unsupported without xpubs", () => {
+      const interaction = SignMultisigTransaction({
+        keystore: LEDGER,
+        network: fixture.network,
+        psbt: fixture.psbt,
+        keyDetails: { xfp: "f57ec65d", path: "m/45'/1'/100'" },
+        walletConfig: null as any,
+      });
+      expect(interaction.isSupported()).toBe(false);
+    });
+
+    it("ConfirmMultisigAddress uses the walletConfig without parsing braidDetails", () => {
+      const multisig = TEST_FIXTURES.multisigs[0];
+      const interaction = ConfirmMultisigAddress({
+        keystore: LEDGER,
+        network: multisig.network,
+        bip32Path: multisig.bip32Path,
+        multisig: { address: multisig.address },
+        walletConfig: braidDetailsToWalletConfig(
+          (<unknown>multisig.braidDetails) as BraidDetails
+        ),
+        policyHmac: multisig.policyHmac,
+      } as any);
+      expect(interaction).toBeInstanceOf(LedgerConfirmMultisigAddress);
+    });
+
+    it("RegisterWalletPolicy accepts LEDGER_V2", () => {
+      const interaction = RegisterWalletPolicy({
+        keystore: LEDGER_V2,
+        verify: false,
+        ...walletConfig,
+      });
+      expect(interaction).toBeInstanceOf(LedgerRegisterWalletPolicy);
     });
   });
 });

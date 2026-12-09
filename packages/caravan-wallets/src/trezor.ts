@@ -56,7 +56,7 @@ import TrezorConnectDefault, {
   TrezorConnect,
 } from "@trezor/connect-web";
 import { BigNumber } from "bignumber.js";
-import { ECPair, payments, Payment } from "bitcoinjs-lib";
+import { ECPair, payments, Payment } from "bitcoinjs-lib-v5";
 
 import { MULTISIG_ROOT } from "./constants";
 import { assertSignatureVerifies, wrapSdkError } from "./errors";

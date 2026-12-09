@@ -6,7 +6,7 @@ This library provides classes for integrating functionality from the
 following keystores into JavaScript applications:
 
 - Trezor hardware wallets (models: One, T)
-- Ledger hardware wallets (models: Nano)
+- Ledger hardware wallets (models: Nano S, Nano S Plus, Nano X, Stax, Flex, Nano Gen5)
 - [Hermit](https://github.com/unchained-capital/hermit)
 
 Full API documentation can be found at
@@ -53,6 +53,34 @@ interactions.
 Each interaction takes different arguments. See the [API
 documentation](https://unchained-capital.github.io/@caravan/wallets)
 for full details.
+
+### Ledger
+
+Ledger devices are reached through Ledger's [Device Management
+Kit](https://developers.ledger.com/docs/device-interaction/dmk-ts) over
+**WebHID**:
+
+- A desktop Chromium-based browser (Chrome, Edge, Brave) is required.
+  Firefox and Safari don't support WebHID.
+- The Ledger **Bitcoin app 2.1.0 or later** is required ("Bitcoin" on
+  mainnet, "Bitcoin Test" on testnet, regtest and signet). If the wrong
+  app is open, the device is asked to open the right one.
+- The first connection must be started from a user gesture (e.g. a
+  click), because the browser shows a device picker. Later connections
+  reuse the authorized device without prompting.
+- Each interaction opens one session to the device for the duration of
+  `run()` and closes it afterwards. Only one Ledger interaction can run
+  at a time; a concurrent `run()` rejects with a `LedgerBusy` error.
+- Device errors are thrown as `LedgerError`, with a user-facing
+  `message`, the Device Management Kit error `tag` (e.g.
+  `DeviceLockedError`) and, when the device returned one, the APDU
+  `statusCode` (e.g. `0x6985` when the user rejected on the device).
+- Set `interaction.onDeviceInteraction` to be told when the device is
+  waiting for the user (`"unlock-device"`, `"confirm-open-app"`,
+  `"verify-address"`, `"register-wallet"`, `"sign-transaction"`, ...).
+
+The Device Management Kit is bundled into this package and only loaded
+the first time a Ledger interaction runs.
 
 ### Applications
 

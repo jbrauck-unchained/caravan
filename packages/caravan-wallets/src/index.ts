@@ -69,7 +69,6 @@ import {
   LedgerGetMetadata,
   LedgerExportPublicKey,
   LedgerExportExtendedPublicKey,
-  LedgerSignMultisigTransaction,
   LedgerSignMessage,
   LedgerConfirmMultisigAddress,
   LedgerRegisterWalletPolicy,
@@ -153,6 +152,7 @@ export function GetMetadata({ keystore }: { keystore: KEYSTORE_TYPES }) {
     case BITBOX:
       return new BitBoxGetMetadata({});
     case LEDGER:
+    case LEDGER_V2:
       return new LedgerGetMetadata();
     case TREZOR:
       return new TrezorGetMetadata();
@@ -207,7 +207,9 @@ export function ExportPublicKey({
         bip32Path,
       });
     case LEDGER:
+    case LEDGER_V2:
       return new LedgerExportPublicKey({
+        network,
         bip32Path,
         includeXFP,
       });
@@ -262,9 +264,8 @@ export function SignMessage({
       });
     case LEDGER:
     case LEDGER_V2:
-      // LedgerSignMessage dispatches internally on the running app
-      // version (legacy Bitcoin app vs v2). Both paths produce BIP-137.
       return new LedgerSignMessage({
+        network: network ?? null,
         bip32Path,
         message,
         pubkey,
@@ -344,6 +345,7 @@ export function ExportExtendedPublicKey({
         bip32Path,
       });
     case LEDGER:
+    case LEDGER_V2:
       return new LedgerExportExtendedPublicKey({
         bip32Path,
         network,
@@ -494,7 +496,16 @@ export function SignMultisigTransaction({
         psbt,
         returnSignatureArray,
       });
-    case LEDGER: {
+    case LEDGER:
+    case LEDGER_V2: {
+      // The Ledger Bitcoin app (>= 2.1.0) only signs for wallets it can
+      // register, which requires every cosigner's extended public key.
+      if (!walletConfig?.extendedPublicKeys?.length) {
+        return new UnsupportedInteraction({
+          code: UNSUPPORTED,
+          text: "Ledger signing requires the wallet configuration (every cosigner's extended public key) so the wallet can be registered on the device.",
+        });
+      }
       let _psbt = psbt;
       if (!_psbt)
         _psbt = getUnsignedMultisigPsbtV0({
@@ -502,36 +513,14 @@ export function SignMultisigTransaction({
           inputs: inputs ? inputs.map(convertLegacyInput) : [],
           outputs: outputs ? outputs.map(convertLegacyOutput) : [],
         }).toBase64();
-      return new LedgerSignMultisigTransaction({
-        network,
-        inputs,
-        outputs,
-        bip32Paths,
-        psbt: _psbt,
-        keyDetails,
-        returnSignatureArray,
-        v2Options: {
-          ...walletConfig,
-          policyHmac,
-          psbt: _psbt,
-          progressCallback,
-          returnSignatureArray,
-        },
-      });
-    }
-    case LEDGER_V2:
-      // if we can know for sure which version of the app
-      // we're going to be interacting with then we
-      // can return this interaction explicitly without
-      // waiting for catching failures and using fallbacks
-      // as in the above with v2Options
       return new LedgerV2SignMultisigTransaction({
         ...walletConfig,
         policyHmac,
-        psbt,
+        psbt: _psbt,
         progressCallback,
         returnSignatureArray,
       });
+    }
     case TREZOR:
       return new TrezorSignMultisigTransaction({
         network,
@@ -651,14 +640,17 @@ export function ConfirmMultisigAddress({
         multisig,
         publicKey,
       });
-    case LEDGER: {
+    case LEDGER:
+    case LEDGER_V2: {
       // TODO: clean this up. The reason for this is that
       // we're expecting this malleable object `multisig` that
       // gets passed in but really these interactions should
       // just get a braid or something derived from it.
-      const braidDetails: BraidDetails = JSON.parse(multisig.braidDetails);
       const _walletConfig =
-        walletConfig || braidDetailsToWalletConfig(braidDetails);
+        walletConfig ||
+        braidDetailsToWalletConfig(
+          JSON.parse(multisig.braidDetails) as BraidDetails,
+        );
       return new LedgerConfirmMultisigAddress({
         // this is for the name of the wallet the address being confirmed is from
         name,
@@ -706,6 +698,7 @@ export function RegisterWalletPolicy({
         walletConfig,
       });
     case LEDGER:
+    case LEDGER_V2:
       return new LedgerRegisterWalletPolicy({
         ...walletConfig,
         policyHmac,
@@ -809,7 +802,8 @@ export function ConfigAdapter({
       return new ColdcardMultisigWalletConfig({
         jsonConfig,
       });
-    case LEDGER: {
+    case LEDGER:
+    case LEDGER_V2: {
       let walletConfig: MultisigWalletConfig;
       if (typeof jsonConfig === "string") {
         walletConfig = JSON.parse(jsonConfig);

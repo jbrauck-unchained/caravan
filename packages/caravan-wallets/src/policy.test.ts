@@ -73,6 +73,15 @@ describe("MultisigWalletPolicy", () => {
     expect(() => POLICY_FIXTURE.policy.toLedgerPolicy()).not.toThrow();
   });
 
+  it("returns the Ledger wallet policy as plain name, template and keys", () => {
+    const { policy } = POLICY_FIXTURE;
+    expect(policy.toLedgerPolicy()).toEqual({
+      name: policy.name,
+      descriptorTemplate: JSON.parse(policy.toJSON()).template,
+      keys: policy.keys,
+    });
+  });
+
   test.each(cases)(
     `can convert to a policy from wallet config $case.name`,
     (vect) => {

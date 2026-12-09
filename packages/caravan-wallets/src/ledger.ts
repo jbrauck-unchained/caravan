@@ -1,6 +1,14 @@
 /**
  * This module provides classes for Ledger hardware wallets.
  *
+ * Devices are reached over WebHID through Ledger's Device Management Kit
+ * (DMK), so a desktop Chromium-based browser (Chrome, Edge, Brave) is
+ * required, and the Ledger Bitcoin app must be version 2.1.0 or later.
+ *
+ * Every interaction opens one session to the device for the duration of
+ * its `run()` and closes it afterwards. The DMK is loaded lazily (see
+ * `ledgerKit.ts`) the first time an interaction runs.
+ *
  * The base classes provided are `LedgerDashboardInteraction` and
  * `LedgerBitcoinInteraction` for interactions requiring being in the
  * Ledger dashboard vs. bitcoin app, respectively.
@@ -10,26 +18,16 @@
  * * LedgerGetMetadata
  * * LedgerExportPublicKey
  * * LedgerExportExtendedPublicKey
- * * LedgerSignMultisigTransaction
+ * * LedgerRegisterWalletPolicy
+ * * LedgerConfirmMultisigAddress
+ * * LedgerV2SignMultisigTransaction
  * * LedgerSignMessage
  */
 import {
   bip32PathToSequence,
   hardenedBIP32Index,
   compressPublicKey,
-  scriptToHex,
-  multisigRedeemScript,
-  multisigWitnessScript,
-  P2SH,
-  P2SH_P2WSH,
-  P2WSH,
-  multisigAddressType,
-  getParentBIP32Path,
-  getFingerprintFromPublicKey,
-  deriveExtendedPublicKey,
-  unsignedMultisigTransaction,
   validateBIP32Path,
-  fingerprintToFixedLengthHex,
   addSignaturesToPSBT,
   BitcoinNetwork,
   validateHex,
@@ -38,15 +36,6 @@ import {
   ExtendedPublicKey,
 } from "@caravan/bitcoin";
 import type { SignMessageResult } from "@caravan/messages";
-import { LegacyInput } from "@caravan/multisig";
-import { translatePSBT } from "@caravan/psbt";
-import LedgerBtc from "@ledgerhq/hw-app-btc";
-import { getAppAndVersion } from "@ledgerhq/hw-app-btc/lib/getAppAndVersion.js";
-import { serializeTransactionOutputs } from "@ledgerhq/hw-app-btc/lib/serializeTransaction.js";
-import { splitTransaction } from "@ledgerhq/hw-app-btc/lib/splitTransaction.js";
-import TransportU2F from "@ledgerhq/hw-transport-u2f";
-import TransportWebUSB from "@ledgerhq/hw-transport-webusb";
-import { AppClient, PsbtV2 as LedgerPsbtV2 } from "ledger-bitcoin";
 
 import { assertSignatureVerifies, wrapSdkError } from "./errors";
 import {
@@ -57,16 +46,39 @@ import {
   ERROR,
   DirectKeystoreInteraction,
 } from "./interaction";
+import {
+  LedgerError,
+  type LedgerInteractionListener,
+  type LedgerPartialSignature,
+  type LedgerSession,
+  normalizeLedgerSignature,
+} from "./ledgerUtils";
 import { MultisigWalletPolicy } from "./policy";
-import { DeviceError, MultisigWalletConfig } from "./types";
+import { MultisigWalletConfig } from "./types";
+
+export {
+  LedgerError,
+  LEDGER_ERROR_TAGS,
+  MIN_LEDGER_BITCOIN_APP_VERSION,
+} from "./ledgerUtils";
+export type {
+  LedgerInteractionListener,
+  LedgerPartialSignature,
+  LedgerSession,
+  LedgerWalletPolicyData,
+} from "./ledgerUtils";
 
 /**
  * Constant defining Ledger interactions.
  */
 export const LEDGER = "ledger";
 
+/**
+ * Kept for backwards compatibility. Ledger interactions no longer depend
+ * on the Bitcoin app generation, so `LEDGER_V2` behaves exactly like
+ * `LEDGER`.
+ */
 export const LEDGER_V2 = "ledger_v2";
-
 
 /**
  * Constant representing the action of pushing the left button on a
@@ -86,21 +98,47 @@ export const LEDGER_RIGHT_BUTTON = "ledger_right_button";
  */
 export const LEDGER_BOTH_BUTTONS = "ledger_both_buttons";
 
-export interface AppAndVersion {
-  name: string;
-  version: string;
-  flags: number | Buffer;
+type LedgerKitModule = typeof import("./ledgerKit");
+
+let ledgerKitPromise: Promise<LedgerKitModule> | null = null;
+
+/**
+ * Load the DMK integration on first use. Keeping it out of the main module
+ * means importing `@caravan/wallets` never evaluates the DMK.
+ */
+function loadLedgerKit(): Promise<LedgerKitModule> {
+  if (!ledgerKitPromise) {
+    ledgerKitPromise = import("./ledgerKit").catch((e) => {
+      ledgerKitPromise = null;
+      throw e;
+    });
+  }
+  return ledgerKitPromise;
+}
+
+/**
+ * Start downloading the DMK as soon as a Ledger interaction is created in
+ * a browser that can use it. The browser only shows its device picker
+ * shortly after a user gesture, so the first connection shouldn't have to
+ * wait for the code to load after the click.
+ */
+function prefetchLedgerKit() {
+  if (typeof navigator !== "undefined" && "hid" in navigator) {
+    loadLedgerKit().catch(() => null);
+  }
 }
 
 /**
  * Base class for interactions with Ledger hardware wallets.
  *
- * Subclasses must implement their own `run()` method.  They may use
- * the `withTransport` and `withApp` methods to connect to the Ledger
- * API's transport or app layers, respectively.
+ * Subclasses must implement their own `run()` method. They should use
+ * `withSession` (or `withBitcoinApp` from `LedgerBitcoinInteraction`) to
+ * talk to the device. Nested calls reuse the same session, so a `run()`
+ * connects to the device exactly once.
  *
  * Errors are not caught, so users of this class (and its subclasses)
- * should use `try...catch` as always.
+ * should use `try...catch` as always. Device errors are thrown as
+ * `LedgerError`.
  *
  * @example
  * import {LedgerInteraction} from "@caravan/wallets";
@@ -108,35 +146,47 @@ export interface AppAndVersion {
  *
  * class SimpleLedgerInteraction extends LedgerInteraction {
  *
- *   constructor({param}) {
- *     super({});
- *     this.param =  param;
- *   }
- *
  *   async run() {
- *     return await this.withApp(async (app, transport) => {
- *       return app.doSomething(this.param); // Not a real Ledger API call
+ *     return this.withSession(async (session) => {
+ *       return session.getMasterFingerprint();
  *     });
  *   }
  *
  * }
  *
  * // usage
- * const interaction = new SimpleLedgerInteraction({param: "foo"});
+ * const interaction = new SimpleLedgerInteraction();
+ * interaction.onDeviceInteraction = (interaction) => console.log(interaction);
  * const result = await interaction.run();
- * console.log(result); // whatever value `app.doSomething(...)` returns
- *
  */
 export class LedgerInteraction extends DirectKeystoreInteraction {
-  appVersion?: string;
+  /**
+   * Optional listener called whenever the device is waiting for the user,
+   * e.g. with `"unlock-device"`, `"confirm-open-app"`, `"verify-address"`,
+   * `"register-wallet"` or `"sign-transaction"`.
+   */
+  onDeviceInteraction?: LedgerInteractionListener;
 
-  appName?: string;
+  private activeSession: LedgerSession | null = null;
+
+  constructor() {
+    super();
+    prefetchLedgerKit();
+  }
+
+  /**
+   * Subclasses must override this. Typed `any` so that subclasses can
+   * return their own result types.
+   */
+  async run(): Promise<any> {
+    throw new Error("Override the `run` method in this interaction.");
+  }
 
   /**
    * Adds `pending` messages at the `info` level about ensuring the
-   * device is plugged in (`device.connect`) and unlocked
-   * (`device.unlock`).  Adds an `active` message at the `info` level
-   * when communicating with the device (`device.active`).
+   * device is plugged in and unlocked (`device.setup`) and selecting it
+   * in the browser (`ledger.device.select`). Adds an `active` message at
+   * the `info` level when communicating with the device (`device.active`).
    */
   messages() {
     const messages = super.messages();
@@ -145,6 +195,12 @@ export class LedgerInteraction extends DirectKeystoreInteraction {
       level: INFO,
       text: "Please plug in and unlock your Ledger.",
       code: "device.setup",
+    });
+    messages.push({
+      state: PENDING,
+      level: INFO,
+      text: "The first time you connect, your browser will ask you to select your Ledger.",
+      code: "ledger.device.select",
     });
     messages.push({
       state: ACTIVE,
@@ -156,122 +212,27 @@ export class LedgerInteraction extends DirectKeystoreInteraction {
   }
 
   /**
-   * Can be called by a subclass during its `run()` method.
-   *
-   * Creates a transport layer connection and passes control to the
-   * `callback` function, with the transport API as the first argument
-   * to the function.
-   *
-   * See the [Ledger API]{@link https://github.com/LedgerHQ/ledgerjs} for general information or a [specific transport API]{@link https://github.com/LedgerHQ/ledgerjs/tree/master/packages/hw-transport-u2f} for examples of API calls.
-   *
-   * @example
-   * async run() {
-   *   return await this.withTransport(async (transport) => {
-   *     return transport.doSomething(); // Not a real Ledger transport API call
-   *   });
-   * }
+   * Run `callback` with an open session to the Ledger, connecting first
+   * if needed. The session is closed when the outermost call finishes,
+   * whether it succeeds or fails.
    */
-  async withTransport(callback: (transport: any) => any) {
-    const useU2F = this.environment.satisfies({
-      firefox: ">70",
+  protected async withSession<T>(
+    callback: (session: LedgerSession) => Promise<T>
+  ): Promise<T> {
+    if (this.activeSession) return callback(this.activeSession);
+
+    const { openLedgerSession } = await loadLedgerKit();
+    const session = await openLedgerSession({
+      onInteraction: (interaction, step) =>
+        this.onDeviceInteraction?.(interaction, step),
     });
-
-    if (useU2F) {
-      try {
-        const transport = await TransportU2F.create();
-        return callback(transport);
-      } catch (err: unknown) {
-        const e = err as DeviceError;
-        throw new Error(e.message);
-      }
-    }
-
+    this.activeSession = session;
     try {
-      const transport = await TransportWebUSB.create();
-      return callback(transport);
-    } catch (err: unknown) {
-      const e = err as DeviceError;
-      if (e.message) {
-        if (e.message === "No device selected.") {
-          e.message = `Select your device in the WebUSB dialog box. Make sure it's plugged in, unlocked, and has the Bitcoin app open.`;
-        }
-        if (
-          e.message ===
-          "undefined is not an object (evaluating 'navigator.usb.getDevices')"
-        ) {
-          e.message = `Safari is not a supported browser.`;
-        }
-      }
-      throw new Error(e.message);
+      return await callback(session);
+    } finally {
+      this.activeSession = null;
+      await session.close();
     }
-  }
-
-  setAppVersion(): Promise<string> {
-    return this.withTransport(async (transport) => {
-      const response: AppAndVersion = await getAppAndVersion(transport);
-      this.appVersion = response.version;
-      this.appName = response.name;
-      return this.appVersion;
-    });
-  }
-
-  async isLegacyApp(): Promise<boolean> {
-    const version = await this.setAppVersion();
-    const [majorVersion, minorVersion] = version.split(".");
-    // if the name includes "Legacy" then it is legacy app
-    if (this.appName && Boolean(this.appName.includes("Legacy"))) return true;
-    // otherwise check version number. < 2.1.0 is legacy
-    return (
-      Number(majorVersion) <= 1 ||
-      (Number(majorVersion) == 2 && Number(minorVersion) < 1)
-    );
-  }
-
-  /**
-   * Can be called by a subclass during its `run()` method.
-   *
-   * Creates a transport layer connection, initializes a bitcoin app
-   * object, and passes control to the `callback` function, with the
-   * app API as the first argument to the function and the transport
-   * API as the second.
-   *
-   * See the [Ledger API]{@link https://github.com/LedgerHQ/ledgerjs} for general information or the [bitcoin app API]{@link https://github.com/LedgerHQ/ledgerjs/tree/master/packages/hw-app-btc} for examples of API calls.
-   *
-   * @example
-   * async run() {
-   *   return await this.withApp(async (app, transport) => {
-   *     return app.doSomething(); // Not a real Ledger bitcoin app API call
-   *   });
-   * }
-   */
-  withApp(callback: (app: any, transport: any) => any) {
-    return this.withTransport(async (transport) => {
-      let app;
-      if (await this.isLegacyApp()) {
-        app = new LedgerBtc(transport);
-      } else {
-        app = new AppClient(transport);
-      }
-      return callback(app, transport);
-    });
-  }
-
-  /**
-   * Close the Transport to free the interface (E.g. could be used in another tab
-   * now that the interaction is over)
-   *
-   * The way the pubkey/xpub/fingerprints are grabbed makes this a little tricky.
-   * Instead of re-writing how that works, let's just add a way to explicitly
-   * close the transport.
-   */
-  closeTransport() {
-    return this.withTransport(async (transport) => {
-      try {
-        await transport.close();
-      } catch (err) {
-        console.error(err);
-      }
-    });
   }
 }
 
@@ -307,19 +268,7 @@ export class LedgerDashboardInteraction extends LedgerInteraction {
  * Base class for interactions which must occur when the Ledger device
  * is open to the bitcoin app.
  */
-export abstract class LedgerBitcoinInteraction extends LedgerInteraction {
-  /**
-   * Whether or not the interaction is supported in legacy versions
-   * of the Ledger App (<=v2.0.6)
-   */
-  abstract isLegacySupported: boolean;
-
-  /**
-   * Whether or not the interaction is supported in non-legacy versions
-   * of the Ledger App (>=v2.1.0)
-   */
-  abstract isV2Supported: boolean;
-
+export class LedgerBitcoinInteraction extends LedgerInteraction {
   /**
    * Adds `pending` and `active` messages at the `info` level urging
    * the user to be in the bitcoin app (`ledger.app.bitcoin`).
@@ -329,48 +278,32 @@ export abstract class LedgerBitcoinInteraction extends LedgerInteraction {
     messages.push({
       state: PENDING,
       level: INFO,
-      text: "Then open the Bitcoin app.",
+      text: "Then open the Bitcoin app (Bitcoin Test for testnet), or approve opening it on your Ledger when asked.",
       code: "ledger.app.bitcoin",
     });
     messages.push({
       state: ACTIVE,
       level: INFO,
-      text: "Make sure you have opened the Bitcoin app.",
+      text: "Make sure you have opened the Bitcoin app (Bitcoin Test for testnet).",
       code: "ledger.app.bitcoin",
     });
     return messages;
   }
 
   /**
-   * Inheriting classes should set properties `this.isLegacySupported`
-   * and `this.isV2Supported` to indicate whether a given interaction
-   * has support for a given interaction. This method can then be called
-   * to check the version of the app being called and return whether or
-   * not the interaction is supported based on that version
+   * Like `withSession`, but first makes sure the right Bitcoin app is
+   * open on the device ("Bitcoin" for mainnet, "Bitcoin Test" otherwise,
+   * either one when `network` is unknown) and that it is version 2.1.0 or
+   * later.
    */
-  async isAppSupported() {
-    if (!this.isSupported()) return false;
-    if (await this.isLegacyApp()) {
-      return this.isLegacySupported;
-    }
-    return this.isV2Supported;
-  }
-
-  /**
-   * Inheriting classes should call the super.run()
-   * as well as set the properties of support before calling their run
-   * in order to check support before calling the actual interaction run
-   *
-   * The return type has to remain any to get inheritance typing to work.
-   */
-  async run(): Promise<any> {
-    const isSupported = await this.isAppSupported();
-    if (!isSupported) {
-      throw new Error(
-        `Method not supported for this version of Ledger app (${this.appVersion})`
-      );
-    }
-    return isSupported;
+  protected withBitcoinApp<T>(
+    callback: (session: LedgerSession) => Promise<T>,
+    network?: string | null
+  ): Promise<T> {
+    return this.withSession(async (session) => {
+      await session.ensureBitcoinApp(network);
+      return callback(session);
+    });
   }
 }
 
@@ -385,8 +318,8 @@ export abstract class LedgerBitcoinInteraction extends LedgerInteraction {
  * const result = await interaction.run();
  * console.log(result);
  * {
- *   spec: "Nano S v1.4.2 (MCU v1.7)",
- *   model: "Nano S",
+ *   spec: "Nano S Plus v1.4.2 (MCU v1.7)",
+ *   model: "Nano S Plus",
  *   version: {
  *     major: "1",
  *     minor: "4",
@@ -402,17 +335,33 @@ export abstract class LedgerBitcoinInteraction extends LedgerInteraction {
  *
  */
 export class LedgerGetMetadata extends LedgerDashboardInteraction {
-  // FIXME entire implementation here is rickety AF.
-
   async run() {
-    return this.withTransport(async (transport) => {
-      try {
-        transport.setScrambleKey("B0L0S");
-        const rawResult = await transport.send(0xe0, 0x01, 0x00, 0x00);
-        return this.parseMetadata(rawResult);
-      } finally {
-        await super.closeTransport();
+    return this.withSession(async (session) => {
+      // GET VERSION (OS) command; only answered from the dashboard.
+      const response = await session.sendApdu(
+        Uint8Array.from([0xe0, 0x01, 0x00, 0x00, 0x00])
+      );
+      const [sw1, sw2] = response.statusCode;
+      if (sw1 !== 0x90 || sw2 !== 0x00) {
+        throw new LedgerError({
+          tag: "LedgerNotInDashboard",
+          errorCode: Buffer.from(response.statusCode).toString("hex"),
+          message:
+            "Close any open app so your Ledger shows its main dashboard, then try again.",
+        });
       }
+      const metadata = this.parseMetadata([
+        ...response.data,
+        ...response.statusCode,
+      ]);
+      // The DMK knows every current model (Nano S Plus, Stax, Flex, Nano
+      // Gen5...), unlike the target-id table in `parseMetadata`.
+      const model = session.deviceModel.productName.replace(/^Ledger /, "");
+      return {
+        ...metadata,
+        model,
+        spec: `${model} v${metadata.version.string} (MCU v${metadata.mcuVersion.string})`,
+      };
     });
   }
 
@@ -579,32 +528,32 @@ export interface LedgerDeviceError {
  *
  * You may want to use `LedgerExportPublicKey` or
  * `LedgerExportExtendedPublicKey` directly.
- *
- * @example
- * import {MAINNET} from "@caravan/bitcoin";
- * import {LedgerExportHDNode} from "@caravan/wallets";
- * const interaction = new LedgerExportHDNode({network: MAINNET, bip32Path: "m/48'/0'/0'/2'/0"});
- * const node = await interaction.run();
- * console.log(node);
  */
 abstract class LedgerExportHDNode extends LedgerBitcoinInteraction {
   bip32Path: string;
 
+  network?: BitcoinNetwork;
+
   bip32ValidationErrorMessage?: LedgerDeviceError;
-
-  abstract isV2Supported: boolean;
-
-  abstract isLegacySupported: boolean;
 
   /**
    * Requires a valid BIP32 path to the node to export.
    *
    * @param {object} options - options argument
    * @param {string} bip32Path - the BIP32 path for the HD node
+   * @param {string} [network] - selects the Bitcoin (mainnet) or Bitcoin
+   * Test app; either is accepted when omitted
    */
-  constructor({ bip32Path }) {
+  constructor({
+    bip32Path,
+    network,
+  }: {
+    bip32Path: string;
+    network?: BitcoinNetwork;
+  }) {
     super();
     this.bip32Path = bip32Path;
+    this.network = network;
     const bip32PathError = validateBIP32Path(bip32Path);
     if (bip32PathError.length) {
       this.bip32ValidationErrorMessage = {
@@ -673,65 +622,13 @@ abstract class LedgerExportHDNode extends LedgerBitcoinInteraction {
   }
 
   /**
-   * Get fingerprint from parent pubkey. This is useful for generating xpubs
-   * which need the fingerprint of the parent pubkey
-   *
-   * Optionally get root fingerprint for device. This is useful for keychecks and necessary
-   * for PSBTs
+   * Returns the root fingerprint of the device as 8 hex characters.
    */
-  async getFingerprint(root = false): Promise<number | string> {
-    if (await this.isLegacyApp()) {
-      const pubkey = root
-        ? await this.getMultisigRootPublicKey()
-        : await this.getParentPublicKey();
-      let fp = getFingerprintFromPublicKey(pubkey);
-      // If asked for a root XFP, zero pad it to length of 8.
-      return root ? fingerprintToFixedLengthHex(fp) : fp.toString();
-    } else if (root) {
-      return this.getXfp();
-    } else {
-      throw new Error(
-        `Method not supported for this version of Ledger app (${this.appVersion})`
-      );
-    }
-  }
-
-  // v2 App and above only
-  async getXfp() {
-    if (await this.isLegacyApp()) {
-      return this.getFingerprint(true);
-    }
-
-    return this.withApp(async (app) => {
-      return await app.getMasterFingerprint();
-    });
-  }
-
-  getParentPublicKey() {
-    return this.withApp(async (app) => {
-      const parentPath = getParentBIP32Path(this.bip32Path);
-      const key = (await app.getWalletPublicKey(parentPath)).publicKey;
-      return key;
-    });
-  }
-
-  getMultisigRootPublicKey() {
-    return this.withApp(async (app) => {
-      const key = (await app.getWalletPublicKey()).publicKey; // Call getWalletPublicKey w no path to get BIP32_ROOT (m)
-      return key;
-    });
-  }
-
-  /**
-   * See {@link https://github.com/LedgerHQ/ledgerjs/tree/master/packages/hw-app-btc#getwalletpublickey}.
-   */
-  run() {
-    return this.withApp(async (app) => {
-      await super.run();
-      // only supported by legacy app
-      const result = await app.getWalletPublicKey(this.bip32Path);
-      return result;
-    });
+  getXfp(): Promise<string> {
+    return this.withBitcoinApp(
+      (session) => session.getMasterFingerprint(),
+      this.network
+    );
   }
 }
 
@@ -748,58 +645,44 @@ abstract class LedgerExportHDNode extends LedgerBitcoinInteraction {
 export class LedgerExportPublicKey extends LedgerExportHDNode {
   includeXFP: boolean;
 
-  readonly isLegacySupported = true;
-
-  readonly isV2Supported = false;
-
   /**
    * @param {string} bip32Path - the BIP32 path for the HD node
+   * @param {string} [network] - bitcoin network
    * @param {boolean} includeXFP - return xpub with root fingerprint concatenated
    */
-  constructor({ bip32Path, includeXFP = false }) {
-    super({ bip32Path });
+  constructor({
+    bip32Path,
+    network,
+    includeXFP = false,
+  }: {
+    bip32Path: string;
+    network?: BitcoinNetwork;
+    includeXFP?: boolean;
+  }) {
+    super({ bip32Path, network });
     this.includeXFP = includeXFP;
   }
 
-  getV2PublicKey() {
-    return this.withApp(async (app) => {
-      const xpub = await app.getExtendedPubkey(this.bip32Path, true);
-      return ExtendedPublicKey.fromBase58(xpub).pubkey;
-    });
-  }
-
   /**
-   * Parses out and compresses the public key from the response of
-   * `LedgerExportHDNode`.
+   * Exports the compressed public key at `bip32Path` (displayed on the
+   * device for confirmation), optionally with the root fingerprint.
    */
   async run() {
-    try {
-      if (await this.isLegacyApp()) {
-        const result = await super.run();
-        const publicKey = this.parsePublicKey((result || {}).publicKey);
-        if (this.includeXFP) {
-          let rootFingerprint = await this.getXfp();
-          return {
-            rootFingerprint,
-            publicKey,
-          };
-        }
-
-        return publicKey;
-      }
-      const publicKey = await this.getV2PublicKey();
+    return this.withBitcoinApp(async (session) => {
+      const xpub = await session.getExtendedPublicKey(this.bip32Path, {
+        checkOnDevice: true,
+      });
+      const publicKey = ExtendedPublicKey.fromBase58(xpub).pubkey;
       if (this.includeXFP) {
-        let rootFingerprint = await this.getXfp();
+        const rootFingerprint = await session.getMasterFingerprint();
         return { rootFingerprint, publicKey };
       }
       return publicKey;
-    } finally {
-      await super.closeTransport();
-    }
+    }, this.network);
   }
 
   /**
-   * Compress the given public key.
+   * Compress the given (uncompressed) public key.
    */
   parsePublicKey(publicKey?: string) {
     if (publicKey) {
@@ -819,27 +702,27 @@ export class LedgerExportPublicKey extends LedgerExportHDNode {
  * Class for wallet extended public key (xpub) interaction at a given BIP32 path.
  */
 export class LedgerExportExtendedPublicKey extends LedgerExportHDNode {
-  network: BitcoinNetwork;
+  declare network: BitcoinNetwork;
 
   includeXFP: boolean;
-
-  readonly isLegacySupported = true;
-
-  readonly isV2Supported = true;
 
   /**
    * @param {string} bip32Path path
    * @param {string} network bitcoin network
-   * @param {boolean} includeXFP - return xpub with root fingerprint concatenated
+   * @param {boolean} includeXFP - kept for compatibility; the root
+   * fingerprint is always returned
    */
-  constructor({ bip32Path, network, includeXFP }) {
-    super({ bip32Path });
-    this.network = network;
+  constructor({
+    bip32Path,
+    network,
+    includeXFP = true,
+  }: {
+    bip32Path: string;
+    network: BitcoinNetwork;
+    includeXFP?: boolean;
+  }) {
+    super({ bip32Path, network });
     this.includeXFP = includeXFP;
-  }
-
-  messages() {
-    return super.messages();
   }
 
   /**
@@ -847,408 +730,17 @@ export class LedgerExportExtendedPublicKey extends LedgerExportHDNode {
    * @example
    * import {LedgerExportExtendedPublicKey} from "@caravan/wallets";
    * const interaction = new LedgerExportExtendedPublicKey({network, bip32Path});
-   * const xpub = await interaction.run();
-   * console.log(xpub);
+   * const {xpub, rootFingerprint} = await interaction.run();
    */
-  async run() {
-    try {
-      if (await this.isLegacyApp()) {
-        const walletPublicKey = await super.run();
-        const fingerprint = await this.getFingerprint();
-        const xpub = deriveExtendedPublicKey(
-          this.bip32Path,
-          walletPublicKey.publicKey,
-          walletPublicKey.chainCode,
-          Number(fingerprint),
-          this.network
-        );
-
-        if (this.includeXFP) {
-          const rootFingerprint = await this.getXfp();
-          return {
-            rootFingerprint,
-            xpub,
-          };
-        }
-        return xpub;
-      } else {
-        const rootFingerprint = await this.getXfp();
-        const xpub = await this.withApp(async (app) => {
-          return app.getExtendedPubkey(this.bip32Path, true);
-        });
-        return { xpub, rootFingerprint };
-      }
-    } finally {
-      await super.closeTransport();
-    }
-  }
-}
-
-interface LedgerSignMultisigTransactionArguments {
-  network: BitcoinNetwork;
-
-  inputs?: LegacyInput[];
-
-  outputs?: object[];
-
-  bip32Paths?: string[];
-
-  psbt?: string;
-
-  // legacy type for key details. typescript
-  // across all libraries should make this more consistent
-  keyDetails?: { xfp: string; path: string };
-
-  returnSignatureArray?: boolean;
-
-  pubkeys?: Buffer[];
-
-  v2Options?: LedgerV2SignTxConstructorArguments;
-}
-
-/**
- * Returns a signature for a bitcoin transaction with inputs from one
- * or many multisig addresses.
- *
- * - `inputs` is an array of `UTXO` objects from `@caravan/bitcoin`
- * - `outputs` is an array of `TransactionOutput` objects from `@caravan/bitcoin`
- * - `bip32Paths` is an array of (`string`) BIP32 paths, one for each input, identifying the path on this device to sign that input with
- *
- * @example
- * import {
- *   generateMultisigFromHex, TESTNET, P2SH,
- * } from "@caravan/bitcoin";
- * import {LedgerSignMultisigTransaction} from "@caravan/wallets";
- * const redeemScript = "5...ae";
- * const inputs = [
- *   {
- *     txid: "8d276c76b3550b145e44d35c5833bae175e0351b4a5c57dc1740387e78f57b11",
- *     index: 1,
- *     multisig: generateMultisigFromHex(TESTNET, P2SH, redeemScript),
- *     amountSats: '1234000'
- *   },
- *   // other inputs...
- * ];
- * const outputs = [
- *   {
- *     amountSats: '1299659',
- *     address: "2NGHod7V2TAAXC1iUdNmc6R8UUd4TVTuBmp"
- *   },
- *   // other outputs...
- * ];
- * const interaction = new LedgerSignMultisigTransaction({
- *   network: TESTNET,
- *   inputs,
- *   outputs,
- *   bip32Paths: ["m/45'/0'/0'/0", // add more, 1 per input],
- * });
- * const signature = await interaction.run();
- * console.log(signatures);
- * // ["ababab...", // 1 per input]
- */
-export class LedgerSignMultisigTransaction extends LedgerBitcoinInteraction {
-  network: BitcoinNetwork;
-
-  inputs: LegacyInput[];
-
-  outputs: object[];
-
-  bip32Paths: string[];
-
-  psbt?: string;
-
-  keyDetails?: { xfp: string; path: string };
-
-  returnSignatureArray?: boolean;
-
-  pubkeys?: Buffer[];
-
-  v2Options?: LedgerV2SignTxConstructorArguments;
-
-  readonly isLegacySupported = true;
-
-  readonly isV2Supported = false;
-
-  constructor({
-    network,
-    inputs = [],
-    outputs = [],
-    bip32Paths = [],
-    psbt,
-    keyDetails,
-    returnSignatureArray = false,
-    v2Options,
-  }: LedgerSignMultisigTransactionArguments) {
-    super();
-    this.network = network;
-    if (!psbt || !keyDetails) {
-      this.inputs = inputs;
-      this.outputs = outputs;
-      this.bip32Paths = bip32Paths;
-    } else {
-      this.psbt = psbt;
-      this.returnSignatureArray = returnSignatureArray;
-
-      const translatedPsbt = translatePSBT(
-        network,
-        v2Options?.addressType || P2SH,
-        this.psbt,
-        keyDetails
-      );
-
-      this.inputs = translatedPsbt?.unchainedInputs;
-      this.outputs = translatedPsbt?.unchainedOutputs;
-      this.bip32Paths = translatedPsbt?.bip32Derivations.map(
-        (b32d) => b32d.path
-      );
-      this.pubkeys = translatedPsbt?.bip32Derivations.map(
-        (b32d) => b32d.pubkey
-      );
-    }
-    this.v2Options = v2Options;
-  }
-
-  /**
-   * Adds messages describing the signing flow.
-   */
-  messages() {
-    const messages = super.messages();
-
-    messages.push({
-      state: ACTIVE,
-      level: WARNING,
-      code: "ledger.sign.delay",
-      text: `Note: this process may take several minutes to complete`,
-      preProcessingTime: this.preProcessingTime(),
-      postProcessingTime: this.postProcessingTime(),
-    });
-
-    if (this.anySegwitInputs()) {
-      messages.push({
-        state: ACTIVE,
-        level: INFO,
-        code: "ledger.sign",
-        version: "<1.6.0",
-        text: `Your Ledger will ask you to "Confirm transaction" and display each output amount and address followed by the the fee amount.`,
-        action: LEDGER_RIGHT_BUTTON,
+  async run(): Promise<{ xpub: string; rootFingerprint: string }> {
+    return this.withBitcoinApp(async (session) => {
+      const rootFingerprint = await session.getMasterFingerprint();
+      const xpub = await session.getExtendedPublicKey(this.bip32Path, {
+        checkOnDevice: true,
       });
-
-      messages.push({
-        state: ACTIVE,
-        level: INFO,
-        code: "ledger.sign",
-        version: ">=1.6.0",
-        text: `Confirm each output on your Ledger device and approve the transaction.`,
-        messages: [
-          {
-            text: `Your Ledger will ask you to "Review transaction".`,
-            action: LEDGER_RIGHT_BUTTON,
-          },
-          {
-            text: `For each output, your Ledger device will display the output amount...`,
-            action: LEDGER_RIGHT_BUTTON,
-          },
-          {
-            text: `...followed by the output address in several parts`,
-            action: LEDGER_RIGHT_BUTTON,
-          },
-          {
-            text: `Your Ledger will display the transaction fees.`,
-            action: LEDGER_RIGHT_BUTTON,
-          },
-          {
-            text: `Your Ledger will ask you to "Accept and send".`,
-            action: LEDGER_BOTH_BUTTONS,
-          },
-        ],
-      });
-    } else {
-      messages.push({
-        state: ACTIVE,
-        level: INFO,
-        code: "ledger.sign",
-        version: "<1.6.0",
-        text: `Confirm each output on your Ledger device and approve the transaction.`,
-        messages: [
-          {
-            text: `For each output, your Ledger will display the output amount and address for you to confirm.`,
-            action: LEDGER_RIGHT_BUTTON,
-          },
-          {
-            text: `Your Ledger will ask if you want to "Confirm the transaction".  Due to a bug in the Ledger software, your device may display the transaction fee as "UNKNOWN".`,
-            action: LEDGER_RIGHT_BUTTON,
-          },
-        ],
-      });
-
-      messages.push({
-        state: ACTIVE,
-        level: INFO,
-        code: "ledger.sign",
-        version: ">=1.6.0",
-        text: `Confirm each output on your Ledger device and approve the transaction.`,
-        messages: [
-          {
-            text: `For each output, your Ledger will ask you to "Review output".`,
-            action: LEDGER_RIGHT_BUTTON,
-          },
-          {
-            text: `Your Ledger will display the output amount.`,
-            action: LEDGER_RIGHT_BUTTON,
-          },
-          {
-            text: `Your Ledger will display the output address in several parts.`,
-            action: LEDGER_RIGHT_BUTTON,
-          },
-          {
-            text: `Your Ledger will ask if you want to "Accept" the output.`,
-            action: LEDGER_BOTH_BUTTONS,
-          },
-          {
-            text: `Your Ledger will ask if you want to "Confirm the transaction".`,
-            action: LEDGER_RIGHT_BUTTON,
-          },
-          {
-            text: `Due to a bug in the Ledger software, your device will display the transaction fee as "UNKNOWN".`,
-            action: LEDGER_RIGHT_BUTTON,
-          },
-          {
-            text: `Your Ledger will ask you to "Accept and send".`,
-            action: LEDGER_BOTH_BUTTONS,
-          },
-        ],
-      });
-    }
-
-    return messages;
+      return { xpub, rootFingerprint };
+    }, this.network);
   }
-
-  preProcessingTime() {
-    // FIXME
-    return 10;
-  }
-
-  postProcessingTime() {
-    // FIXME
-    return 10;
-  }
-
-  /**
-   * See {@link https://github.com/LedgerHQ/ledgerjs/tree/master/packages/hw-app-btc#signp2shtransaction}.
-   *
-   * Input signatures produced will always have a trailing `...01`
-   * {@link https://bitcoin.org/en/glossary/sighash-all SIGHASH_ALL}
-   * byte.
-   */
-  async run() {
-    // will check app support and throw error if not supported
-    try {
-      await super.run();
-    } catch (e) {
-      // in order to support backwards compatibility, if it's not supported
-      // we'll try and run with v2 options instead
-      if (!this.v2Options || !Object.keys(this.v2Options)) {
-        throw e;
-      }
-      const interaction = new LedgerV2SignMultisigTransaction(this.v2Options);
-      return interaction.run();
-    }
-
-    return this.withApp(async (app, transport) => {
-      try {
-        // FIXME: Explain the rationale behind this choice.
-        transport.setExchangeTimeout(20000 * this.outputs.length);
-        const transactionSignature = await app.signP2SHTransaction({
-          inputs: this.ledgerInputs(),
-          associatedKeysets: this.ledgerKeysets(),
-          outputScriptHex: this.ledgerOutputScriptHex(),
-          lockTime: 0, // locktime, 0 is no locktime
-          sigHashType: 1, // sighash type, 1 is SIGHASH_ALL
-          segwit: this.anySegwitInputs(),
-          transactionVersion: 1, // tx version
-        });
-        // If we were passed a PSBT initially, we want to return a PSBT with partial signatures
-        // rather than the normal array of signatures.
-        if (this.psbt && !this.returnSignatureArray && this.pubkeys) {
-          return addSignaturesToPSBT(
-            this.network,
-            this.psbt,
-            this.pubkeys,
-            this.parseSignature(transactionSignature, "buffer")
-          );
-        } else {
-          return this.parseSignature(transactionSignature, "hex");
-        }
-      } finally {
-        transport.close();
-      }
-    });
-  }
-
-  ledgerInputs() {
-    return this.inputs.map((input) => {
-      const addressType = multisigAddressType(input.multisig);
-      const inputTransaction = splitTransaction(input.transactionHex, true); // FIXME: should the 2nd parameter here always be true?
-      const scriptFn =
-        addressType === P2SH ? multisigRedeemScript : multisigWitnessScript;
-      const scriptHex = scriptToHex(scriptFn(input.multisig));
-      return [inputTransaction, input.index, scriptHex]; // can add sequence number for RBF as an additional element
-    });
-  }
-
-  ledgerKeysets() {
-    return this.bip32Paths.map((bip32Path) => this.ledgerBIP32Path(bip32Path));
-  }
-
-  ledgerOutputScriptHex() {
-    const txHex = unsignedMultisigTransaction(
-      this.network,
-      this.inputs,
-      this.outputs
-    ).toHex();
-    const splitTx = splitTransaction(txHex, this.anySegwitInputs());
-    return serializeTransactionOutputs(splitTx).toString("hex");
-  }
-
-  ledgerBIP32Path(bip32Path: string) {
-    return bip32Path.split("/").slice(1).join("/");
-  }
-
-  anySegwitInputs() {
-    for (let i = 0; i < this.inputs.length; i++) {
-      const input = this.inputs[i];
-      const addressType = multisigAddressType(input.multisig);
-      if (addressType === P2SH_P2WSH || addressType === P2WSH) {
-        return true;
-      }
-    }
-    return false;
-  }
-}
-
-/**
- * Normalize Ledger's `{v, r, s}` ECDSA signature output into a canonical
- * BIP-137 base64 65-byte signature.
- *
- * Header byte = `v + 39`, the segwit-bech32 (P2WPKH) range. Matches the
- * address type the verifier derives from the cosigner pubkey.
- *
- * `r` and `s` are zero-padded to 32 bytes each — Ledger's SDK returns
- * them as hex strings and can strip leading zeros, but the BIP-137 wire
- * form needs fixed-width fields.
- */
-function normalizeLedgerSignature(vrs: {
-  v: number;
-  r: string;
-  s: string;
-}): string {
-  const headerByte = vrs.v + 39;
-  const sig = Buffer.concat([
-    Buffer.from([headerByte]),
-    Buffer.from(vrs.r.padStart(64, "0"), "hex"),
-    Buffer.from(vrs.s.padStart(64, "0"), "hex"),
-  ]);
-  return sig.toString("base64");
 }
 
 /**
@@ -1262,26 +754,27 @@ export class LedgerSignMessage extends LedgerBitcoinInteraction {
 
   pubkey: string;
 
+  network?: BitcoinNetwork | null;
+
   bip32ValidationErrorMessage?: LedgerDeviceError;
-
-  readonly isLegacySupported = true;
-
-  readonly isV2Supported = true;
 
   constructor({
     bip32Path,
     message,
     pubkey,
+    network,
   }: {
     bip32Path: string;
     message: string;
     pubkey: string;
+    network?: BitcoinNetwork | null;
   }) {
     super();
 
     this.bip32Path = bip32Path;
     this.message = message;
     this.pubkey = pubkey;
+    this.network = network;
 
     const bip32PathError = validateBIP32Path(bip32Path);
     if (bip32PathError.length) {
@@ -1311,7 +804,7 @@ export class LedgerSignMessage extends LedgerBitcoinInteraction {
       state: ACTIVE,
       level: INFO,
       code: "ledger.sign",
-      text: 'Your Ledger will ask you to "Confirm Message" for signing.',
+      text: "Your Ledger will ask you to review and sign the message.",
       action: LEDGER_RIGHT_BUTTON,
     });
 
@@ -1319,53 +812,31 @@ export class LedgerSignMessage extends LedgerBitcoinInteraction {
   }
 
   /**
-   * Signs `this.message` with the key at `this.bip32Path` on the Ledger
-   * Bitcoin app. Returns the canonical `SignMessageResult` shape.
-   *
-   * Two app generations:
-   * - Legacy `Btc.signMessage(path, messageHex)` returns `{v, r, s}`;
-   *   normalizeLedgerSignature wraps with a header byte.
-   * - v2 `AppClient.signMessage(message: Buffer, path: string)` returns a
-   *   base64 BIP-137 signature directly. (Note the reversed positional
-   *   order vs the legacy SDK.)
+   * Signs `this.message` with the key at `this.bip32Path` and returns the
+   * canonical `SignMessageResult` shape.
    */
   async run(): Promise<SignMessageResult> {
-    await super.run();
-    return this.withApp(async (app, transport) => {
+    return this.withBitcoinApp(async (session) => {
+      let signature: string;
       try {
-        transport.setExchangeTimeout(20000);
-
-        let signature: string;
-        try {
-          if (await this.isLegacyApp()) {
-            const messageHex = Buffer.from(this.message, "utf8").toString(
-              "hex",
-            );
-            const vrs = await app.signMessage(this.bip32Path, messageHex);
-            signature = normalizeLedgerSignature(vrs);
-          } else {
-            const messageBuf = Buffer.from(this.message, "utf8");
-            signature = await app.signMessage(messageBuf, this.bip32Path);
-          }
-        } catch (err) {
-          throw wrapSdkError(LEDGER, err);
-        }
-
-        assertSignatureVerifies(LEDGER, {
-          message: this.message,
-          signature,
-          pubkey: this.pubkey,
-        });
-
-        return {
-          bip32Path: this.bip32Path,
-          signature,
-          pubkey: this.pubkey,
-        };
-      } finally {
-        transport.close();
+        const vrs = await session.signMessage(this.bip32Path, this.message);
+        signature = normalizeLedgerSignature(vrs);
+      } catch (err) {
+        throw wrapSdkError(LEDGER, err);
       }
-    });
+
+      assertSignatureVerifies(LEDGER, {
+        message: this.message,
+        signature,
+        pubkey: this.pubkey,
+      });
+
+      return {
+        bip32Path: this.bip32Path,
+        signature,
+        pubkey: this.pubkey,
+      };
+    }, this.network);
   }
 }
 
@@ -1381,15 +852,9 @@ interface RegistrationConstructorArguments extends MultisigWalletConfig {
 export abstract class LedgerBitcoinV2WithRegistrationInteraction extends LedgerBitcoinInteraction {
   walletPolicy: MultisigWalletPolicy;
 
-  private policyHmac?: Buffer;
-
-  policyId?: Buffer;
+  private policyHmac?: string;
 
   readonly network: BitcoinNetwork;
-
-  readonly isLegacySupported = false;
-
-  readonly isV2Supported = true;
 
   constructor({
     policyHmac,
@@ -1399,8 +864,7 @@ export abstract class LedgerBitcoinV2WithRegistrationInteraction extends LedgerB
     if (policyHmac) {
       const error = validateHex(policyHmac);
       if (error) throw new Error(`Invalid policyHmac`);
-      // TODO validate length
-      this.policyHmac = Buffer.from(policyHmac, "hex");
+      this.policyHmac = policyHmac.toLowerCase();
     }
 
     this.network = walletConfig.network;
@@ -1423,46 +887,47 @@ export abstract class LedgerBitcoinV2WithRegistrationInteraction extends LedgerB
   }
 
   get POLICY_HMAC() {
-    if (this.policyHmac) return this.policyHmac?.toString("hex");
-    return "";
+    return this.policyHmac || "";
   }
 
   set POLICY_HMAC(policyHmac: string) {
-    this.policyHmac = Buffer.from(policyHmac, "hex");
+    this.policyHmac = policyHmac.toLowerCase();
   }
 
+  /**
+   * Returns the root fingerprint of the device as 8 hex characters.
+   */
   async getXfp(): Promise<string> {
-    return this.withApp(async (app: AppClient) => {
-      return app.getMasterFingerprint();
-    });
+    return this.withBitcoinApp(
+      (session) => session.getMasterFingerprint(),
+      this.network
+    );
   }
 
+  /**
+   * Registers the wallet policy on the device (the user confirms every
+   * detail) unless an HMAC is already known and `verify` is false.
+   * Returns the policy HMAC.
+   */
   async registerWallet(verify = false): Promise<Buffer> {
-    if (this.policyHmac && !verify) return Promise.resolve(this.policyHmac);
+    if (this.policyHmac && !verify) {
+      return Buffer.from(this.policyHmac, "hex");
+    }
 
-    // if we don't have a registered policy yet, then let's handle that
-    return this.withApp(async (app: AppClient) => {
-      const policy = this.walletPolicy.toLedgerPolicy();
-      const [policyId, policyHmac] = await app.registerWallet(policy);
-      const buff = Buffer.from(policyHmac);
+    return this.withBitcoinApp(async (session) => {
+      const policyHmac = await session.registerWallet(
+        this.walletPolicy.toLedgerPolicy()
+      );
 
-      if (
-        verify &&
-        this.policyHmac &&
-        this.policyHmac.toString("hex") !== buff.toString("hex")
-      ) {
+      if (verify && this.policyHmac && this.policyHmac !== policyHmac) {
         console.error(
-          `Policy registrations did not match. Expected ${this.policyHmac.toString(
-            "hex"
-          )}; Actual: ${buff.toString("hex")}`
+          `Policy registrations did not match. Expected ${this.policyHmac}; Actual: ${policyHmac}`
         );
       }
 
-      this.policyHmac = buff;
-      this.policyId = policyId;
-
-      return buff;
-    });
+      this.policyHmac = policyHmac;
+      return Buffer.from(policyHmac, "hex");
+    }, this.network);
   }
 }
 
@@ -1470,6 +935,7 @@ interface LedgerRegisterWalletPolicyArguments
   extends RegistrationConstructorArguments {
   verify?: boolean;
 }
+
 export class LedgerRegisterWalletPolicy extends LedgerBitcoinV2WithRegistrationInteraction {
   readonly verify: boolean;
 
@@ -1515,14 +981,12 @@ export class LedgerRegisterWalletPolicy extends LedgerBitcoinV2WithRegistrationI
     return messages;
   }
 
-  async run() {
-    try {
-      await super.run();
-      const policy = await this.registerWallet(this.verify);
-      return Buffer.from(policy).toString("hex");
-    } finally {
-      await super.closeTransport();
-    }
+  /**
+   * Returns the policy HMAC as hex.
+   */
+  async run(): Promise<string> {
+    const policyHmac = await this.registerWallet(this.verify);
+    return policyHmac.toString("hex");
   }
 }
 
@@ -1536,13 +1000,15 @@ interface ConfirmAddressConstructorArguments
 }
 
 /**
- * Interaction for confirming an address on a ledger device. Requires a registered
- * wallet to complete successfully. Only supported on Ledger v2.1.0 or above.
+ * Interaction for confirming an address on a ledger device. Registers the
+ * wallet first if no policy HMAC is given.
  */
 export class LedgerConfirmMultisigAddress extends LedgerBitcoinV2WithRegistrationInteraction {
   braidIndex: 0 | 1;
 
   addressIndex: number;
+
+  bip32Path: string;
 
   readonly expected?: string;
 
@@ -1550,14 +1016,14 @@ export class LedgerConfirmMultisigAddress extends LedgerBitcoinV2WithRegistratio
 
   constructor({
     policyHmac,
-    // addressIndex,
     display,
     expected,
     bip32Path,
-    // braidIndex,
     ...walletConfig
   }: ConfirmAddressConstructorArguments) {
     super({ policyHmac, ...walletConfig });
+
+    this.bip32Path = bip32Path;
 
     // Get braid and address indexes from the bip32 path This should
     // always be the final 2 elements in the path.
@@ -1572,7 +1038,7 @@ export class LedgerConfirmMultisigAddress extends LedgerBitcoinV2WithRegistratio
 
     this.braidIndex = braidIndex;
 
-    if (addressIndex < 0)
+    if (!Number.isInteger(addressIndex) || addressIndex < 0)
       throw new Error(`Invalid address index ${addressIndex}`);
     this.addressIndex = addressIndex;
 
@@ -1583,9 +1049,6 @@ export class LedgerConfirmMultisigAddress extends LedgerBitcoinV2WithRegistratio
     this.expected = expected;
   }
 
-  /**
-   * Adds messages about BIP32 path warnings.
-   */
   messages() {
     const messages = super.messages();
 
@@ -1621,7 +1084,7 @@ export class LedgerConfirmMultisigAddress extends LedgerBitcoinV2WithRegistratio
   }
 
   getAddress(): Promise<string> {
-    return this.withApp(async (app: AppClient) => {
+    return this.withBitcoinApp(async (session) => {
       // make sure wallet is registered or has an hmac
       // before calling this method
       if (!this.POLICY_HMAC) {
@@ -1629,26 +1092,20 @@ export class LedgerConfirmMultisigAddress extends LedgerBitcoinV2WithRegistratio
           "Can't get wallet address without a wallet registration"
         );
       }
-      return app.getWalletAddress(
+      return session.getWalletAddress(
         this.walletPolicy.toLedgerPolicy(),
-        Buffer.from(this.POLICY_HMAC, "hex"),
-        this.braidIndex,
+        this.POLICY_HMAC,
         this.addressIndex,
-        this.display
+        { change: this.braidIndex === 1, checkOnDevice: this.display }
       );
-    });
+    }, this.network);
   }
 
-  async run() {
-    try {
-      // run the app version support checks, register wallet if necessary
-      await super.run();
+  async run(): Promise<string> {
+    return this.withSession(async () => {
       await this.registerWallet();
-      // TODO doesn't handle catching error where policy doesn't match well
-      return await this.getAddress();
-    } finally {
-      await super.closeTransport();
-    }
+      return this.getAddress();
+    });
   }
 }
 
@@ -1660,17 +1117,19 @@ interface LedgerV2SignTxConstructorArguments
   returnSignatureArray?: boolean;
 }
 
-type InputIndex = number;
-// a Buffer with either a 33-byte compressed pubkey or a 32-byte
-// x-only pubkey whose corresponding secret key was used to sign;
-type PubKey = Buffer;
-// a Buffer with the corresponding signature.
-type SignatureBuffer = Buffer;
+/**
+ * A partial signature returned by the Ledger for one input.
+ */
+export type LedgerSignatures = LedgerPartialSignature;
 
-type LedgerSignature = { pubkey: PubKey; signature: SignatureBuffer };
-// return type of ledger after signing
-export type LedgerSignatures = [InputIndex, LedgerSignature];
-
+/**
+ * Signs a multisig PSBT with a registered wallet policy. Registers the
+ * wallet first (in the same device session) if no policy HMAC is given.
+ *
+ * Returns the PSBT with this device's partial signatures added, or an
+ * array of hex signatures (ordered by input) when `returnSignatureArray`
+ * is set.
+ */
 export class LedgerV2SignMultisigTransaction extends LedgerBitcoinV2WithRegistrationInteraction {
   private psbt: PsbtV2;
 
@@ -1678,8 +1137,8 @@ export class LedgerV2SignMultisigTransaction extends LedgerBitcoinV2WithRegistra
 
   private signatures: LedgerSignatures[] = [];
 
-  // optionally, a callback that will be called every time a signature is produced during
-  //  * the signing process. The callback does not receive any argument, but can be used to track progress.
+  // optionally, a callback that will be called once for every signature
+  // produced by the device. The callback does not receive any argument.
   public progressCallback?: () => void;
 
   // keeping this until we have a way to add signatures to psbtv2 directly
@@ -1713,24 +1172,77 @@ export class LedgerV2SignMultisigTransaction extends LedgerBitcoinV2WithRegistra
     }
   }
 
-  async signPsbt(): Promise<LedgerSignatures[]> {
-    return this.withApp(async (app: AppClient) => {
-      const ledgerPsbt = new LedgerPsbtV2();
-      ledgerPsbt.deserialize(
-        Buffer.from(this.psbt.serialize("base64"), "base64")
-      );
-      this.signatures = await app.signPsbt(
-        ledgerPsbt,
-        this.walletPolicy.toLedgerPolicy(),
-        Buffer.from(this.POLICY_HMAC, "hex") || null,
-        this.progressCallback
-      );
+  /**
+   * Adds messages describing the signing flow.
+   */
+  messages() {
+    const messages = super.messages();
+
+    messages.push({
+      state: ACTIVE,
+      level: WARNING,
+      code: "ledger.sign.delay",
+      text: `Note: this process may take several minutes to complete`,
+      preProcessingTime: this.preProcessingTime(),
+      postProcessingTime: this.postProcessingTime(),
     });
+
+    messages.push({
+      state: ACTIVE,
+      level: INFO,
+      code: "ledger.sign",
+      version: ">=2.1.0",
+      text: `Review the transaction on your Ledger device and approve it.`,
+      messages: [
+        {
+          text: `Your Ledger will show the name of the registered wallet you are spending from.`,
+          action: LEDGER_RIGHT_BUTTON,
+        },
+        {
+          text: `For each output, your Ledger will display the amount and the address.`,
+          action: LEDGER_RIGHT_BUTTON,
+        },
+        {
+          text: `Your Ledger will display the transaction fee.`,
+          action: LEDGER_RIGHT_BUTTON,
+        },
+        {
+          text: `Approve the transaction to sign it.`,
+          action: LEDGER_BOTH_BUTTONS,
+        },
+      ],
+    });
+
+    return messages;
+  }
+
+  preProcessingTime() {
+    // FIXME
+    return 10;
+  }
+
+  postProcessingTime() {
+    // FIXME
+    return 10;
+  }
+
+  async signPsbt(): Promise<LedgerSignatures[]> {
+    return this.withBitcoinApp(async (session) => {
+      this.signatures = await session.signPsbt(
+        this.walletPolicy.toLedgerPolicy(),
+        this.POLICY_HMAC,
+        this.psbt.serialize("base64")
+      );
+      if (this.progressCallback) {
+        this.signatures.forEach(() => this.progressCallback?.());
+      }
+      return this.signatures;
+    }, this.network);
   }
 
   get SIGNATURES() {
     return this.signatures.map((sig) =>
-      Buffer.from(sig[1].signature).toString("hex")
+      Buffer.from(sig.signature).toString("hex")
     );
   }
 
@@ -1739,22 +1251,19 @@ export class LedgerV2SignMultisigTransaction extends LedgerBitcoinV2WithRegistra
       this.network,
       this.unsignedPsbt,
       // array of pubkeys as buffers
-      this.signatures.map((sig) => Buffer.from(sig[1].pubkey)),
+      this.signatures.map((sig) => Buffer.from(sig.pubkey)),
       // array of sigs as buffers
-      this.signatures.map((sig) => Buffer.from(sig[1].signature))
+      this.signatures.map((sig) => Buffer.from(sig.signature))
     );
   }
 
   async run() {
-    try {
-      // run the app version support checks, register wallet if necessary
-      await super.run();
+    return this.withSession(async () => {
+      // register wallet if necessary, then sign in the same session
       await this.registerWallet();
       await this.signPsbt();
       if (this.returnSignatureArray) return this.SIGNATURES;
       return this.SIGNED_PSTBT;
-    } finally {
-      await super.closeTransport();
-    }
+    });
   }
 }

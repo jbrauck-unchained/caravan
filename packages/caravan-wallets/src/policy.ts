@@ -11,7 +11,8 @@ import {
   validateExtendedPublicKeyForNetwork,
 } from "@caravan/bitcoin";
 import { BraidDetails, MultisigWalletConfig } from "@caravan/multisig";
-import { WalletPolicy } from "ledger-bitcoin";
+
+import type { LedgerWalletPolicyData } from "./ledgerUtils";
 
 export class KeyOrigin {
   readonly xfp: string;
@@ -195,8 +196,16 @@ export class MultisigWalletPolicy {
     });
   }
 
-  toLedgerPolicy() {
-    return new WalletPolicy(this.name, this.template, this.keys);
+  /**
+   * Returns the policy in the shape the Ledger Bitcoin app expects
+   * (BIP-388 wallet policy: name, descriptor template, key origins).
+   */
+  toLedgerPolicy(): LedgerWalletPolicyData {
+    return {
+      name: this.name,
+      descriptorTemplate: this.template,
+      keys: this.keys,
+    };
   }
 
   get keys() {
