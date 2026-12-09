@@ -7,6 +7,7 @@ import {
   LEDGER_ERROR_TAGS,
   LedgerError,
   assertBitcoinAppSupported,
+  bitcoinAppsForNetwork,
   compareVersions,
   expectedBitcoinAppName,
   isExpectedBitcoinApp,
@@ -98,10 +99,37 @@ describe("ledgerUtils", () => {
       ["DeviceSessionNotFound", /disconnected/],
       ["DeviceNotRecognizedError", /wasn't recognized/],
       ["SendApduTimeoutError", /Timed out/],
+      ["DeviceNotOnboardedError", /choose a PIN/],
+      ["OutOfMemoryDAError", /enough space/],
+      ["UnsupportedFirmwareDAError", /firmware is too old/],
+      ["UnsupportedApplicationDAError", /isn't available/],
+      ["WebSocketConnectionError", /reach Ledger's servers/],
+      ["FetchError", /reach Ledger's servers/],
     ])("maps the %s tag", (tag, message) => {
       const err = toLedgerError({ _tag: tag });
       expect(err.tag).toEqual(tag);
       expect(err.message).toMatch(message);
+    });
+
+    it.each([
+      ["WebSocketError", /reach Ledger's servers/],
+      ["WebSocketClosed", /reach Ledger's servers/],
+      ["InvalidConnection", /reach Ledger's servers/],
+      ["ServerError", /servers reported an error/],
+      ["Transport", /disconnected/],
+    ])("maps a SecureChannelError of type %s", (errorType, message) => {
+      const err = toLedgerError({ _tag: "SecureChannelError", errorType });
+      expect(err.tag).toEqual("SecureChannelError");
+      expect(err.message).toMatch(message);
+    });
+
+    it("falls back for other SecureChannelError types", () => {
+      expect(
+        toLedgerError({
+          _tag: "SecureChannelError",
+          errorType: "InvalidServerData",
+        }).message
+      ).toEqual("Ledger error: SecureChannelError");
     });
 
     it("falls back to the DMK message, then the original error message", () => {
@@ -150,6 +178,15 @@ describe("ledgerUtils", () => {
       expect(expectedBitcoinAppName(Network.SIGNET)).toEqual("Bitcoin Test");
       expect(expectedBitcoinAppName()).toBeNull();
       expect(expectedBitcoinAppName(null)).toBeNull();
+    });
+
+    it("installs Bitcoin on mainnet or an unknown network, Bitcoin Test elsewhere", () => {
+      expect(bitcoinAppsForNetwork(Network.MAINNET)).toEqual(["Bitcoin"]);
+      expect(bitcoinAppsForNetwork()).toEqual(["Bitcoin"]);
+      expect(bitcoinAppsForNetwork(null)).toEqual(["Bitcoin"]);
+      expect(bitcoinAppsForNetwork(Network.TESTNET)).toEqual(["Bitcoin Test"]);
+      expect(bitcoinAppsForNetwork(Network.REGTEST)).toEqual(["Bitcoin Test"]);
+      expect(bitcoinAppsForNetwork(Network.SIGNET)).toEqual(["Bitcoin Test"]);
     });
 
     it("accepts either Bitcoin app when the network is unknown", () => {
@@ -301,6 +338,33 @@ describe("ledgerUtils", () => {
         ["unlock-device", "os.openApp.steps.getDeviceStatus"],
         ["sign-transaction", "signer.btc.steps.signPsbt"],
       ]);
+    });
+
+    it("passes every pending intermediate value to onIntermediate", async () => {
+      const onIntermediate = vi.fn();
+      const progress = (currentProgress: number) => ({
+        status: "pending",
+        intermediateValue: {
+          requiredUserInteraction: "none",
+          installPlan: { currentIndex: 0, currentProgress },
+        },
+      });
+      const action = {
+        observable: of(
+          { status: "not-started" },
+          progress(0),
+          progress(0.5),
+          progress(0.5),
+          { status: "completed", output: "done" }
+        ),
+        cancel: vi.fn(),
+      };
+      await runDeviceAction(action, vi.fn(), onIntermediate);
+      expect(
+        onIntermediate.mock.calls.map(
+          ([value]) => value.installPlan.currentProgress
+        )
+      ).toEqual([0, 0.5, 0.5]);
     });
 
     it("rejects with a mapped LedgerError on an error state", async () => {

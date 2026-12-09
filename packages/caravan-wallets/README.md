@@ -82,6 +82,51 @@ Kit](https://developers.ledger.com/docs/device-interaction/dmk-ts) over
 The Device Management Kit is bundled into this package and only loaded
 the first time a Ledger interaction runs.
 
+#### Device setup
+
+These interactions get a Ledger ready without sending users to Ledger
+Wallet (formerly Ledger Live):
+
+- `LedgerSetupDevice({ network, onStep, onProgress })` does everything in
+  one connection. It checks that the device is genuine, installs the
+  Bitcoin app for `network` (or updates it to the latest version), then
+  returns the device's firmware and app status. If the device fails the
+  genuine check, it throws a `LedgerError` tagged `LedgerNotGenuine` and
+  installs nothing.
+- `LedgerGenuineCheck` resolves with `{ isGenuine }`.
+- `LedgerInstallBitcoinApp({ network, onProgress })` installs or updates
+  the Bitcoin app only.
+- `LedgerGetDeviceInfo` returns the model, firmware version, any newer
+  firmware, and the installed apps with any newer versions.
+
+```javascript
+import { Network } from "@caravan/bitcoin";
+import { LedgerSetupDevice } from "@caravan/wallets";
+
+const setup = new LedgerSetupDevice({
+  network: Network.MAINNET,
+  onStep: (step) => console.log(step), // "genuine-check", "install-app", "device-info"
+  onProgress: ({ appName, progress }) => console.log(appName, progress), // 0 to 1
+});
+setup.onDeviceInteraction = (prompt) => console.log(prompt); // e.g. "allow-secure-connection"
+const { installed, alreadyInstalled, device, firmwareUpdate } =
+  await setup.run();
+```
+
+Things to know:
+
+- **Ledger's servers are required.** These interactions talk to
+  `https://manager.api.live.ledger.com` and
+  `wss://scriptrunner.api.live.ledger.com`. If your page has a Content
+  Security Policy, allow both in `connect-src`. The device asks the user
+  to allow a secure connection to Ledger first.
+- **Firmware can't be updated here.** When `firmwareUpdate` isn't `null`,
+  tell users to update the firmware with Ledger Wallet.
+- **PIN and recovery phrase setup happens on the device.** A device that
+  hasn't been set up yet fails with a `DeviceNotOnboardedError`
+  `LedgerError` that says so.
+- Any app open on the device is closed first.
+
 ### Applications
 
 The following minimal React example shows how an application developer

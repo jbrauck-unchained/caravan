@@ -26,6 +26,7 @@ export const LEDGER_ERROR_TAGS = {
   STOPPED: "LedgerActionStopped",
   UNSUPPORTED_APP: "LedgerUnsupportedApp",
   UNSUPPORTED_BROWSER: "LedgerUnsupportedBrowser",
+  NOT_GENUINE: "LedgerNotGenuine",
   UNKNOWN: "LedgerUnknownError",
 } as const;
 
@@ -63,6 +64,48 @@ export interface LedgerAppInfo {
 export interface LedgerDeviceModel {
   id: string;
   productName: string;
+}
+
+/** An app installed on a Ledger, with the newer version if one exists. */
+export interface LedgerAppVersion {
+  name: string;
+  version: string;
+  /** The newer version Ledger offers, or `null` if this one is current. */
+  update: string | null;
+}
+
+/** Firmware and app status of a Ledger, as reported by Ledger's servers. */
+export interface LedgerDeviceInfo {
+  /** e.g. "Ledger Nano S Plus" */
+  model: string;
+  firmwareVersion: string;
+  /**
+   * The newer firmware version Ledger offers, or `null` if the firmware is
+   * current. Firmware can only be updated with Ledger Wallet.
+   */
+  firmwareUpdate: string | null;
+  apps: LedgerAppVersion[];
+}
+
+/** Progress of an app install or update. */
+export interface LedgerInstallProgress {
+  appName: string;
+  /** Zero-based position of `appName` among the apps being installed. */
+  appIndex: number;
+  appCount: number;
+  /** From 0 to 1. */
+  progress: number;
+}
+
+export type LedgerInstallProgressListener = (
+  progress: LedgerInstallProgress
+) => void;
+
+export interface LedgerInstallResult {
+  /** Apps that were installed or updated by this request. */
+  installed: LedgerAppInfo[];
+  /** Names of apps that were already installed and up to date. */
+  alreadyInstalled: string[];
 }
 
 /**
@@ -111,6 +154,25 @@ export interface LedgerSession {
     bip32Path: string,
     message: string
   ): Promise<LedgerMessageSignature>;
+  /**
+   * Firmware version, installed apps and available updates. Closes any
+   * open app and uses Ledger's servers; the user may be asked on the device
+   * to allow a secure connection.
+   */
+  getDeviceInfo(): Promise<LedgerDeviceInfo>;
+  /**
+   * Ask Ledger's servers whether the device is genuine. Closes any open
+   * app; the user is asked on the device to allow a secure connection.
+   */
+  genuineCheck(): Promise<boolean>;
+  /**
+   * Install the named apps, or update them to the latest version, through
+   * Ledger's servers. Closes any open app.
+   */
+  installOrUpdateApps(
+    appNames: string[],
+    onProgress?: LedgerInstallProgressListener
+  ): Promise<LedgerInstallResult>;
   close(): Promise<void>;
 }
 
@@ -160,13 +222,15 @@ const DISCONNECTED_MESSAGE =
   "Your Ledger was disconnected. Reconnect it, unlock it and try again.";
 const UNSUPPORTED_BROWSER_MESSAGE =
   "This browser can't connect to a Ledger. Use a desktop Chromium-based browser with WebHID support, such as Chrome, Edge or Brave.";
+const LEDGER_SERVERS_UNREACHABLE_MESSAGE =
+  "Couldn't reach Ledger's servers. Check your internet connection and try again.";
 
 const MESSAGES_BY_ERROR_CODE: Record<string, string> = {
   "6985": "The request was rejected on your Ledger.",
   "5501": "The request was declined on your Ledger.",
   "5515": LOCKED_MESSAGE,
   "6807":
-    "The required Bitcoin app is not installed on your Ledger. Install it with Ledger Live and try again.",
+    "The required Bitcoin app is not installed on your Ledger. Install it with Ledger Wallet and try again.",
   "6e00":
     "The Bitcoin app is not open on your Ledger. Open the Bitcoin app and try again.",
   "6d00":
@@ -190,7 +254,16 @@ const MESSAGES_BY_TAG: Record<string, string> = {
   UnknownDeviceError:
     "This Ledger model wasn't recognized. Update your Ledger's firmware and try again.",
   DeviceNotOnboardedError:
-    "This Ledger hasn't been set up yet. Finish setting it up with Ledger Live and try again.",
+    "This Ledger hasn't been set up yet. Finish setting it up on the device (choose a PIN and write down the recovery phrase), then try again.",
+  OutOfMemoryDAError:
+    "There isn't enough space on your Ledger. Remove an app you don't use with Ledger Wallet, then try again.",
+  UnsupportedFirmwareDAError:
+    "Your Ledger's firmware is too old. Update it with Ledger Wallet, then try again.",
+  UnsupportedApplicationDAError:
+    "This app isn't available for your Ledger's firmware. Update the firmware with Ledger Wallet, then try again.",
+  WebSocketConnectionError: LEDGER_SERVERS_UNREACHABLE_MESSAGE,
+  FetchError: LEDGER_SERVERS_UNREACHABLE_MESSAGE,
+  NetworkDAError: LEDGER_SERVERS_UNREACHABLE_MESSAGE,
   DeviceDisconnectedWhileSendingError: DISCONNECTED_MESSAGE,
   DeviceDisconnectedBeforeSendingApdu: DISCONNECTED_MESSAGE,
   DeviceSessionNotFound: DISCONNECTED_MESSAGE,
@@ -206,6 +279,20 @@ const MESSAGES_BY_TAG: Record<string, string> = {
     "Your Ledger is busy with another request. Wait for it to finish and try again.",
   SendApduConcurrencyError:
     "Your Ledger is busy with another request. Wait for it to finish and try again.",
+};
+
+/**
+ * DMK `SecureChannelError`s (talking to Ledger's servers) carry the actual
+ * problem in `errorType`. Types the DMK already turns into their own
+ * errors (locked, refused, out of memory) aren't listed.
+ */
+const MESSAGES_BY_SECURE_CHANNEL_ERROR_TYPE: Record<string, string> = {
+  InvalidConnection: LEDGER_SERVERS_UNREACHABLE_MESSAGE,
+  WebSocketError: LEDGER_SERVERS_UNREACHABLE_MESSAGE,
+  WebSocketClosed: LEDGER_SERVERS_UNREACHABLE_MESSAGE,
+  ServerError:
+    "Ledger's servers reported an error. Wait a few minutes and try again.",
+  Transport: DISCONNECTED_MESSAGE,
 };
 
 function readString(obj: unknown, key: string): string | null {
@@ -229,8 +316,14 @@ export function toLedgerError(err: unknown): LedgerError {
   const errorCode =
     typeof rawErrorCode === "string" ? rawErrorCode.toLowerCase() : "";
 
+  const secureChannelErrorType =
+    tag === "SecureChannelError" ? readString(err, "errorType") : null;
+
   const mapped =
-    (errorCode && MESSAGES_BY_ERROR_CODE[errorCode]) || MESSAGES_BY_TAG[tag];
+    (errorCode && MESSAGES_BY_ERROR_CODE[errorCode]) ||
+    (secureChannelErrorType &&
+      MESSAGES_BY_SECURE_CHANNEL_ERROR_TYPE[secureChannelErrorType]) ||
+    MESSAGES_BY_TAG[tag];
 
   const original =
     readString(err, "message") ||
@@ -279,6 +372,14 @@ export function expectedBitcoinAppName(network?: string | null): string | null {
     : LEDGER_BITCOIN_TEST_APP;
 }
 
+/**
+ * The Bitcoin app to install for `network`: "Bitcoin" for mainnet or an
+ * unknown network, "Bitcoin Test" for testnet, regtest and signet.
+ */
+export function bitcoinAppsForNetwork(network?: string | null): string[] {
+  return [expectedBitcoinAppName(network) || LEDGER_BITCOIN_APP];
+}
+
 export function isExpectedBitcoinApp(appName: string, network?: string | null) {
   const expected = expectedBitcoinAppName(network);
   if (expected) return appName === expected;
@@ -317,7 +418,7 @@ export function assertBitcoinAppSupported(app: LedgerAppInfo): void {
   if (compareVersions(app.version, MIN_LEDGER_BITCOIN_APP_VERSION) < 0) {
     throw new LedgerError({
       tag: LEDGER_ERROR_TAGS.UNSUPPORTED_APP,
-      message: `Your Ledger ${app.name} app is version ${app.version}. Version ${MIN_LEDGER_BITCOIN_APP_VERSION} or later is required. Update it with Ledger Live and try again.`,
+      message: `Your Ledger ${app.name} app is version ${app.version}. Version ${MIN_LEDGER_BITCOIN_APP_VERSION} or later is required. Update it with Ledger Wallet and try again.`,
     });
   }
 }
@@ -378,11 +479,17 @@ export interface DeviceActionLike<Output> {
   cancel(): void;
 }
 
+export interface DeviceActionIntermediateValueLike {
+  requiredUserInteraction?: string;
+  step?: string;
+  [key: string]: unknown;
+}
+
 export interface DeviceActionStateLike<Output> {
   status: string;
   output?: Output;
   error?: unknown;
-  intermediateValue?: { requiredUserInteraction?: string; step?: string };
+  intermediateValue?: DeviceActionIntermediateValueLike;
 }
 
 /**
@@ -391,11 +498,13 @@ export interface DeviceActionStateLike<Output> {
  * Resolves with `output` once the action completes. Rejects with a
  * `LedgerError` if it errors, is stopped, or ends without completing.
  * Every pending state that needs the user to do something on the device
- * is reported to `onInteraction`.
+ * is reported to `onInteraction`. Every pending state's intermediate value
+ * (e.g. install progress) is passed to `onIntermediate`.
  */
 export function runDeviceAction<Output>(
   action: DeviceActionLike<Output>,
-  onInteraction?: LedgerInteractionListener
+  onInteraction?: LedgerInteractionListener,
+  onIntermediate?: (intermediateValue: DeviceActionIntermediateValueLike) => void
 ): Promise<Output> {
   return new Promise<Output>((resolve, reject) => {
     let settled = false;
@@ -426,6 +535,9 @@ export function runDeviceAction<Output>(
               onInteraction(interaction, state.intermediateValue?.step);
             }
             lastInteraction = interaction;
+            if (onIntermediate && state.intermediateValue) {
+              onIntermediate(state.intermediateValue);
+            }
             break;
           }
           case "completed":

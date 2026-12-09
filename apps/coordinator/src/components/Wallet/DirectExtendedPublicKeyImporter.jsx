@@ -5,10 +5,13 @@ import {
   PENDING,
   ACTIVE,
   ERROR,
+  LEDGER,
+  LEDGER_V2,
   ExportExtendedPublicKey,
 } from "@caravan/wallets";
 import { Button, TextField, FormHelperText, Box, Grid } from "@mui/material";
 import InteractionMessages from "../InteractionMessages";
+import LedgerDeviceSetup from "./LedgerDeviceSetup";
 
 class DirectExtendedPublicKeyImporter extends React.Component {
   constructor(props) {
@@ -16,6 +19,7 @@ class DirectExtendedPublicKeyImporter extends React.Component {
     this.state = {
       extendedPublicKeyError: "",
       status: this.interaction().isSupported() ? PENDING : UNSUPPORTED,
+      ledgerSetupActive: false,
     };
   }
 
@@ -34,8 +38,8 @@ class DirectExtendedPublicKeyImporter extends React.Component {
   };
 
   render = () => {
-    const { extendedPublicKeyImporter } = this.props;
-    const { status, extendedPublicKeyError } = this.state;
+    const { extendedPublicKeyImporter, network } = this.props;
+    const { status, extendedPublicKeyError, ledgerSetupActive } = this.state;
     const interaction = this.interaction();
     if (status === UNSUPPORTED) {
       return (
@@ -76,6 +80,14 @@ class DirectExtendedPublicKeyImporter extends React.Component {
         <FormHelperText>
           Use the default value if you don&rsquo;t understand BIP32 paths.
         </FormHelperText>
+        {[LEDGER, LEDGER_V2].includes(extendedPublicKeyImporter.method) && (
+          <LedgerDeviceSetup
+            network={network}
+            disabled={status === ACTIVE}
+            onStart={this.startLedgerSetup}
+            onFinish={this.finishLedgerSetup}
+          />
+        )}
         <Box mt={2}>
           <Button
             type="button"
@@ -83,7 +95,9 @@ class DirectExtendedPublicKeyImporter extends React.Component {
             color="primary"
             size="large"
             onClick={this.import}
-            disabled={this.hasBIP32PathError() || status === ACTIVE}
+            disabled={
+              this.hasBIP32PathError() || status === ACTIVE || ledgerSetupActive
+            }
           >
             Import Extended Public Key
           </Button>
@@ -119,6 +133,18 @@ class DirectExtendedPublicKeyImporter extends React.Component {
       console.error(e);
       this.setState({ extendedPublicKeyError: e.message, status: PENDING });
     }
+    enableChangeMethod();
+  };
+
+  startLedgerSetup = () => {
+    const { disableChangeMethod } = this.props;
+    disableChangeMethod();
+    this.setState({ ledgerSetupActive: true });
+  };
+
+  finishLedgerSetup = () => {
+    const { enableChangeMethod } = this.props;
+    this.setState({ ledgerSetupActive: false });
     enableChangeMethod();
   };
 

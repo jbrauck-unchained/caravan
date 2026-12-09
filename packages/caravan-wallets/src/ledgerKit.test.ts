@@ -23,17 +23,24 @@ vi.mock("@ledgerhq/device-management-kit", () => {
   class GetAppAndVersionCommand {
     readonly name = "getAppAndVersion";
   }
-  class OpenAppDeviceAction {
+  class FakeDeviceAction {
     readonly args: unknown;
 
     constructor(args: unknown) {
       this.args = args;
     }
   }
+  class OpenAppDeviceAction extends FakeDeviceAction {}
+  class GenuineCheckDeviceAction extends FakeDeviceAction {}
+  class InstallOrUpdateAppsDeviceAction extends FakeDeviceAction {}
+  class GetDeviceMetadataDeviceAction extends FakeDeviceAction {}
   return {
     DeviceManagementKitBuilder,
     GetAppAndVersionCommand,
     OpenAppDeviceAction,
+    GenuineCheckDeviceAction,
+    InstallOrUpdateAppsDeviceAction,
+    GetDeviceMetadataDeviceAction,
     isSuccessCommandResult: (result: { status: string }) =>
       result.status === "SUCCESS",
   };
@@ -524,6 +531,230 @@ describe("ledgerKit", () => {
       expect(mockDmk.sendApdu).toHaveBeenCalledWith({
         sessionId: "session-1",
         apdu: Uint8Array.from([0xe0, 0x01]),
+      });
+    });
+  });
+
+  describe("device setup actions", () => {
+    let session: Awaited<ReturnType<typeof openLedgerSession>>;
+
+    const app = (versionName: string, version: string) => ({
+      versionName,
+      version,
+    });
+
+    function lastDeviceAction() {
+      const calls = mockDmk.executeDeviceAction.mock.calls;
+      return calls[calls.length - 1][0];
+    }
+
+    beforeEach(async () => {
+      session = await openLedgerSession();
+    });
+
+    afterEach(async () => {
+      await session.close();
+    });
+
+    it("runs the genuine check from the dashboard", async () => {
+      const onInteraction = vi.fn();
+      await session.close();
+      const withListener = await openLedgerSession({ onInteraction });
+      mockDmk.executeDeviceAction.mockReturnValue({
+        observable: of(
+          {
+            status: "pending",
+            intermediateValue: {
+              requiredUserInteraction: "allow-secure-connection",
+            },
+          },
+          { status: "completed", output: { isGenuine: true } }
+        ),
+        cancel: vi.fn(),
+      });
+      await expect(withListener.genuineCheck()).resolves.toBe(true);
+      await withListener.close();
+      const { sessionId, deviceAction } = lastDeviceAction();
+      expect(sessionId).toEqual("session-1");
+      expect(deviceAction.constructor.name).toEqual("GenuineCheckDeviceAction");
+      expect(deviceAction.args).toEqual({ input: {} });
+      expect(onInteraction.mock.calls.map(([prompt]) => prompt)).toEqual([
+        "allow-secure-connection",
+      ]);
+    });
+
+    it("reports a device that isn't genuine", async () => {
+      mockDmk.executeDeviceAction.mockReturnValue(
+        completed({ isGenuine: false })
+      );
+      await expect(session.genuineCheck()).resolves.toBe(false);
+    });
+
+    it("installs or updates apps to the latest version and reports progress", async () => {
+      const plan = (currentIndex: number, currentProgress: number) => ({
+        status: "pending",
+        intermediateValue: {
+          requiredUserInteraction: "none",
+          step: "os.installOrUpdateApps.steps.installApplication",
+          installPlan: {
+            installPlan: [app("Bitcoin Test", "2.4.1")],
+            alreadyInstalled: [],
+            missingApplications: [],
+            currentIndex,
+            currentProgress,
+          },
+        },
+      });
+      mockDmk.executeDeviceAction.mockReturnValue({
+        observable: of(
+          {
+            status: "pending",
+            intermediateValue: {
+              requiredUserInteraction: "none",
+              step: "os.installOrUpdateApps.steps.updateDeviceMetadata",
+              installPlan: null,
+            },
+          },
+          plan(0, 0),
+          plan(0, 0.5),
+          plan(0, 1),
+          // past the end of the plan once the last app is done
+          plan(1, 0),
+          {
+            status: "completed",
+            output: {
+              successfullyInstalled: [app("Bitcoin Test", "2.4.1")],
+              alreadyInstalled: [],
+              missingApplications: [],
+            },
+          }
+        ),
+        cancel: vi.fn(),
+      });
+      const onProgress = vi.fn();
+      await expect(
+        session.installOrUpdateApps(["Bitcoin Test"], onProgress)
+      ).resolves.toEqual({
+        installed: [{ name: "Bitcoin Test", version: "2.4.1" }],
+        alreadyInstalled: [],
+      });
+      const { deviceAction } = lastDeviceAction();
+      expect(deviceAction.constructor.name).toEqual(
+        "InstallOrUpdateAppsDeviceAction"
+      );
+      expect(deviceAction.args).toEqual({
+        input: {
+          applications: [
+            { name: "Bitcoin Test", constraints: [{ minVersion: "latest" }] },
+          ],
+          allowMissingApplication: false,
+        },
+      });
+      expect(onProgress.mock.calls.map(([p]) => p)).toEqual(
+        [0, 0.5, 1].map((progress) => ({
+          appName: "Bitcoin Test",
+          appIndex: 0,
+          appCount: 1,
+          progress,
+        }))
+      );
+    });
+
+    it("reports apps that were already up to date", async () => {
+      mockDmk.executeDeviceAction.mockReturnValue(
+        completed({
+          successfullyInstalled: [],
+          alreadyInstalled: ["Bitcoin"],
+          missingApplications: [],
+        })
+      );
+      await expect(session.installOrUpdateApps(["Bitcoin"])).resolves.toEqual({
+        installed: [],
+        alreadyInstalled: ["Bitcoin"],
+      });
+    });
+
+    it.each([
+      [{ _tag: "OutOfMemoryDAError" }, /enough space/],
+      [{ _tag: "RefusedByUserDAError" }, /rejected/],
+      [
+        { _tag: "SecureChannelError", errorType: "WebSocketError" },
+        /reach Ledger's servers/,
+      ],
+    ])("maps install errors (%o)", async (error, message) => {
+      mockDmk.executeDeviceAction.mockReturnValue({
+        observable: of({ status: "error", error }),
+        cancel: vi.fn(),
+      });
+      const err = await session.installOrUpdateApps(["Bitcoin"]).catch((e) => e);
+      expect(err).toBeInstanceOf(LedgerError);
+      expect(err.message).toMatch(message);
+    });
+
+    it("reads firmware and app versions with available updates", async () => {
+      mockDmk.executeDeviceAction.mockReturnValue(
+        completed({
+          firmwareVersion: { mcu: "5.24", bootloader: "1.16", os: "1.4.0" },
+          firmwareUpdateContext: {
+            currentFirmware: { version: "1.4.0" },
+            availableUpdate: {
+              finalFirmware: { version: "1.5.0" },
+              mcuUpdateRequired: false,
+            },
+          },
+          applications: [
+            app("Bitcoin Test", "2.3.0"),
+            app("Ethereum", "1.19.1"),
+          ],
+          applicationsUpdates: [app("Bitcoin Test", "2.4.1")],
+          installedLanguages: [],
+          catalog: { applications: [], languagePackages: [] },
+          customImage: {},
+        })
+      );
+      await expect(session.getDeviceInfo()).resolves.toEqual({
+        model: "Ledger Nano S Plus",
+        firmwareVersion: "1.4.0",
+        firmwareUpdate: "1.5.0",
+        apps: [
+          { name: "Bitcoin Test", version: "2.3.0", update: "2.4.1" },
+          { name: "Ethereum", version: "1.19.1", update: null },
+        ],
+      });
+      const { deviceAction } = lastDeviceAction();
+      expect(deviceAction.constructor.name).toEqual(
+        "GetDeviceMetadataDeviceAction"
+      );
+      expect(deviceAction.args).toEqual({ input: { useSecureChannel: true } });
+    });
+
+    it("reports no firmware update when the firmware is current", async () => {
+      mockDmk.executeDeviceAction.mockReturnValue(
+        completed({
+          firmwareVersion: { os: "1.5.0" },
+          firmwareUpdateContext: { currentFirmware: { version: "1.5.0" } },
+          applications: [],
+          applicationsUpdates: [],
+        })
+      );
+      await expect(session.getDeviceInfo()).resolves.toMatchObject({
+        firmwareVersion: "1.5.0",
+        firmwareUpdate: null,
+        apps: [],
+      });
+    });
+
+    it("maps a device that hasn't been set up yet", async () => {
+      mockDmk.executeDeviceAction.mockReturnValue({
+        observable: of({
+          status: "error",
+          error: { _tag: "DeviceNotOnboardedError" },
+        }),
+        cancel: vi.fn(),
+      });
+      await expect(session.genuineCheck()).rejects.toMatchObject({
+        tag: "DeviceNotOnboardedError",
+        message: expect.stringMatching(/choose a PIN/),
       });
     });
   });

@@ -12,8 +12,14 @@ import {
   type DeviceManagementKit,
   DeviceManagementKitBuilder,
   type DiscoveredDevice,
+  GenuineCheckDeviceAction,
   GetAppAndVersionCommand,
   type GetAppAndVersionResponse,
+  GetDeviceMetadataDeviceAction,
+  type GetDeviceMetadataDAOutput,
+  InstallOrUpdateAppsDeviceAction,
+  type InstallOrUpdateAppsDAOutput,
+  type InstallPlan,
   OpenAppDeviceAction,
   isSuccessCommandResult,
 } from "@ledgerhq/device-management-kit";
@@ -32,9 +38,14 @@ import { firstValueFrom, skip, take, timeout } from "rxjs";
 import {
   LEDGER_BITCOIN_APP,
   LEDGER_ERROR_TAGS,
+  type DeviceActionIntermediateValueLike,
   type LedgerAppInfo,
+  type LedgerAppVersion,
+  type LedgerDeviceInfo,
   type LedgerDeviceModel,
   LedgerError,
+  type LedgerInstallProgressListener,
+  type LedgerInstallResult,
   type LedgerInteractionListener,
   type LedgerMessageSignature,
   type LedgerPartialSignature,
@@ -176,7 +187,10 @@ class DmkLedgerSession implements LedgerSession {
     this.signer = new SignerBtcBuilder({ dmk, sessionId }).build();
   }
 
-  private run<Output>(start: () => any): Promise<Output> {
+  private run<Output>(
+    start: () => any,
+    onIntermediate?: (value: DeviceActionIntermediateValueLike) => void
+  ): Promise<Output> {
     let action;
     try {
       action = start();
@@ -184,7 +198,14 @@ class DmkLedgerSession implements LedgerSession {
       // e.g. the session disappeared because the device was unplugged
       return Promise.reject(toLedgerError(e));
     }
-    return runDeviceAction<Output>(action, this.onInteraction);
+    return runDeviceAction<Output>(action, this.onInteraction, onIntermediate);
+  }
+
+  private executeDeviceAction(deviceAction: any) {
+    return this.dmk.executeDeviceAction({
+      sessionId: this.sessionId,
+      deviceAction,
+    });
   }
 
   async getAppAndVersion(): Promise<LedgerAppInfo> {
@@ -333,6 +354,89 @@ class DmkLedgerSession implements LedgerSession {
       })
     );
     return { v: output.v, r: output.r, s: output.s };
+  }
+
+  // The setup actions below go to the dashboard themselves, closing any
+  // open app, and talk to Ledger's servers over a secure channel.
+
+  async getDeviceInfo(): Promise<LedgerDeviceInfo> {
+    // Reuses the metadata the DMK cached earlier in this session (e.g. by
+    // an install) when it is still valid, to avoid another device prompt.
+    const output = await this.run<GetDeviceMetadataDAOutput>(() =>
+      this.executeDeviceAction(
+        new GetDeviceMetadataDeviceAction({
+          input: { useSecureChannel: true },
+        })
+      )
+    );
+    const updates = new Map(
+      (output.applicationsUpdates || []).map((app) => [
+        app.versionName,
+        app.version,
+      ])
+    );
+    const apps: LedgerAppVersion[] = (output.applications || [])
+      .filter((app) => app && app.versionName)
+      .map((app) => ({
+        name: app.versionName,
+        version: app.version,
+        update: updates.get(app.versionName) ?? null,
+      }));
+    return {
+      model: this.deviceModel.productName,
+      firmwareVersion: output.firmwareVersion.os,
+      firmwareUpdate:
+        output.firmwareUpdateContext?.availableUpdate?.finalFirmware.version ??
+        null,
+      apps,
+    };
+  }
+
+  async genuineCheck(): Promise<boolean> {
+    const output = await this.run<{ isGenuine: boolean }>(() =>
+      this.executeDeviceAction(new GenuineCheckDeviceAction({ input: {} }))
+    );
+    return output.isGenuine;
+  }
+
+  async installOrUpdateApps(
+    appNames: string[],
+    onProgress?: LedgerInstallProgressListener
+  ): Promise<LedgerInstallResult> {
+    const output = await this.run<InstallOrUpdateAppsDAOutput>(
+      () =>
+        this.executeDeviceAction(
+          new InstallOrUpdateAppsDeviceAction({
+            input: {
+              applications: appNames.map((name) => ({
+                name,
+                // install it if missing, update it if not the latest
+                constraints: [{ minVersion: "latest" }],
+              })),
+              allowMissingApplication: false,
+            },
+          })
+        ),
+      (value) => {
+        const plan = value.installPlan as InstallPlan | null | undefined;
+        if (!onProgress || !plan) return;
+        const app = plan.installPlan?.[plan.currentIndex];
+        if (!app) return;
+        onProgress({
+          appName: app.versionName,
+          appIndex: plan.currentIndex,
+          appCount: plan.installPlan.length,
+          progress: plan.currentProgress,
+        });
+      }
+    );
+    return {
+      installed: output.successfullyInstalled.map((app) => ({
+        name: app.versionName,
+        version: app.version,
+      })),
+      alreadyInstalled: [...output.alreadyInstalled],
+    };
   }
 
   async close(): Promise<void> {

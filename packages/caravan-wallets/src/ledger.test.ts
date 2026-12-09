@@ -52,6 +52,9 @@ function fakeSession(): FakeSession {
     getWalletAddress: vi.fn(),
     signPsbt: vi.fn(),
     signMessage: vi.fn(),
+    getDeviceInfo: vi.fn(),
+    genuineCheck: vi.fn(),
+    installOrUpdateApps: vi.fn(),
     close: vi.fn().mockResolvedValue(null),
   };
 }
