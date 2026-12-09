@@ -16,12 +16,17 @@ import {
   Box,
   Typography,
   Button,
+  Collapse,
 } from "@mui/material";
 import HelpOutlineIcon from "@mui/icons-material/HelpOutline";
 import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 import { satoshisToBitcoins } from "@caravan/bitcoin";
 import { formatDistanceToNow } from "date-fns";
-import { OpenInNew } from "@mui/icons-material";
+import {
+  KeyboardArrowDown,
+  KeyboardArrowUp,
+  OpenInNew,
+} from "@mui/icons-material";
 import {
   TransactionT,
   TransactionTableProps,
@@ -30,6 +35,7 @@ import {
   SortBy,
   SortDirection,
 } from "../types";
+import { HistoryTransactionFlow } from "../../TransactionFlow";
 
 // Helper function to format the relative time
 const formatRelativeTime = (timestamp?: number): string => {
@@ -252,10 +258,13 @@ const TransactionTableHeader: React.FC<{
   </TableHead>
 );
 
-// A single transaction row with optional showAcceleration column
+// A single transaction row with optional showAcceleration column and an
+// optional expandable flow diagram
 const TransactionTableRow: React.FC<{
   tx: TransactionT;
   showAcceleration: boolean;
+  expandable: boolean;
+  columnCount: number;
   network?: string;
   onClickTransaction?: (txid: string) => void;
   onAccelerateTransaction?: (tx: TransactionT) => void;
@@ -263,122 +272,163 @@ const TransactionTableRow: React.FC<{
   renderActions?: (tx: TransactionT) => React.ReactNode;
 }> = ({
   tx,
+  expandable,
+  columnCount,
   network,
   onClickTransaction,
   onAccelerateTransaction,
   onCopySuccess,
   renderActions,
 }) => {
+  const [expanded, setExpanded] = useState(false);
   // Check if transaction can be accelerated (pending/unconfirmed)
   const canAccelerate = !tx.status.confirmed;
   return (
-    <TableRow>
-      <TableCell>
-        <Box display="flex" alignItems="center">
-          <Tooltip title={tx.txid}>
-            <Chip
-              label={`${tx.txid.substring(0, 8)}...`}
-              variant="outlined"
-              size="small"
-              onClick={(e) => {
-                e.stopPropagation(); // Prevent row click from firing
-                navigator.clipboard
-                  .writeText(tx.txid)
-                  .then(() => {
-                    onCopySuccess();
-                  })
-                  .catch((err) => {
-                    console.error("Could not copy text: ", err);
-                  });
-              }}
-              style={{ cursor: "pointer" }}
-            />
-          </Tooltip>
-          {tx.isSpent && (
-            <Tooltip title="This transaction created UTXOs that have been spent">
-              <Box display="flex" alignItems="center" ml={1}>
-                <Chip
-                  label="Spent"
+    <>
+      <TableRow
+        sx={expandable ? { "& > td": { borderBottom: "unset" } } : undefined}
+      >
+        <TableCell>
+          <Box display="flex" alignItems="center">
+            {expandable && (
+              <Tooltip title={expanded ? "Hide flow" : "Show flow"}>
+                <IconButton
                   size="small"
-                  color="default"
-                  sx={{ fontSize: "0.7rem" }}
-                />
-                <HelpOutlineIcon
-                  fontSize="small"
-                  sx={{ fontSize: "0.9rem", ml: 0.5, color: "text.secondary" }}
-                />
-              </Box>
+                  aria-label={
+                    expanded ? "Hide transaction flow" : "Show transaction flow"
+                  }
+                  aria-expanded={expanded}
+                  onClick={() => setExpanded((open) => !open)}
+                  sx={{ mr: 0.5 }}
+                >
+                  {expanded ? (
+                    <KeyboardArrowUp fontSize="small" />
+                  ) : (
+                    <KeyboardArrowDown fontSize="small" />
+                  )}
+                </IconButton>
+              </Tooltip>
+            )}
+            <Tooltip title={tx.txid}>
+              <Chip
+                label={`${tx.txid.substring(0, 8)}...`}
+                variant="outlined"
+                size="small"
+                onClick={(e) => {
+                  e.stopPropagation(); // Prevent row click from firing
+                  navigator.clipboard
+                    .writeText(tx.txid)
+                    .then(() => {
+                      onCopySuccess();
+                    })
+                    .catch((err) => {
+                      console.error("Could not copy text: ", err);
+                    });
+                }}
+                style={{ cursor: "pointer" }}
+              />
+            </Tooltip>
+            {tx.isSpent && (
+              <Tooltip title="This transaction created UTXOs that have been spent">
+                <Box display="flex" alignItems="center" ml={1}>
+                  <Chip
+                    label="Spent"
+                    size="small"
+                    color="default"
+                    sx={{ fontSize: "0.7rem" }}
+                  />
+                  <HelpOutlineIcon
+                    fontSize="small"
+                    sx={{
+                      fontSize: "0.9rem",
+                      ml: 0.5,
+                      color: "text.secondary",
+                    }}
+                  />
+                </Box>
+              </Tooltip>
+            )}
+          </Box>
+        </TableCell>
+        <TableCell>{formatRelativeTime(tx.status.blockTime)}</TableCell>
+        <TableCell>{tx.vsize || tx.size}</TableCell>
+        <TableCell>
+          <FeeDisplay feeInSats={tx.fee} isReceived={tx.isReceived} />
+        </TableCell>
+        <TableCell>
+          <ValueDisplay valueInSats={tx.valueToWallet} />
+        </TableCell>
+        <TableCell>
+          <Chip
+            label={tx.status.confirmed ? "Confirmed" : "Pending"}
+            color={tx.status.confirmed ? "success" : "warning"}
+            size="small"
+          />
+        </TableCell>
+        {/* Accelerate button for pending transactions */}
+        {canAccelerate &&
+          onAccelerateTransaction &&
+          (!tx.fee ? (
+            <Tooltip title="You cannot accelerate received transactions, only transactions you've sent.">
+              <TableCell>
+                <Box>
+                  <Button
+                    variant="outlined"
+                    size="small"
+                    color="primary"
+                    disabled={true}
+                  >
+                    Accelerate
+                  </Button>
+                </Box>
+              </TableCell>
+            </Tooltip>
+          ) : (
+            <TableCell>
+              <Button
+                variant="outlined"
+                size="small"
+                color="primary"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onAccelerateTransaction(tx);
+                }}
+              >
+                Accelerate
+              </Button>
+            </TableCell>
+          ))}
+        <TableCell>
+          {network && (
+            <Tooltip title="View in your preferred block explorer">
+              <IconButton
+                size="small"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  // Let parent handle block explorer navigation
+                  onClickTransaction?.(tx.txid);
+                }}
+              >
+                <OpenInNew fontSize="small" />
+              </IconButton>
             </Tooltip>
           )}
-        </Box>
-      </TableCell>
-      <TableCell>{formatRelativeTime(tx.status.blockTime)}</TableCell>
-      <TableCell>{tx.vsize || tx.size}</TableCell>
-      <TableCell>
-        <FeeDisplay feeInSats={tx.fee} isReceived={tx.isReceived} />
-      </TableCell>
-      <TableCell>
-        <ValueDisplay valueInSats={tx.valueToWallet} />
-      </TableCell>
-      <TableCell>
-        <Chip
-          label={tx.status.confirmed ? "Confirmed" : "Pending"}
-          color={tx.status.confirmed ? "success" : "warning"}
-          size="small"
-        />
-      </TableCell>
-      {/* Accelerate button for pending transactions */}
-      {canAccelerate &&
-        onAccelerateTransaction &&
-        (!tx.fee ? (
-          <Tooltip title="You cannot accelerate received transactions, only transactions you've sent.">
-            <TableCell>
-              <Box>
-                <Button
-                  variant="outlined"
-                  size="small"
-                  color="primary"
-                  disabled={true}
-                >
-                  Accelerate
-                </Button>
+          {/* Render custom actions if provided */}
+          {renderActions && renderActions(tx)}
+        </TableCell>
+      </TableRow>
+      {expandable && (
+        <TableRow>
+          <TableCell colSpan={columnCount} sx={{ py: 0 }}>
+            <Collapse in={expanded} timeout="auto" unmountOnExit>
+              <Box sx={{ py: 2 }}>
+                <HistoryTransactionFlow txid={tx.txid} />
               </Box>
-            </TableCell>
-          </Tooltip>
-        ) : (
-          <TableCell>
-            <Button
-              variant="outlined"
-              size="small"
-              color="primary"
-              onClick={(e) => {
-                e.stopPropagation();
-                onAccelerateTransaction(tx);
-              }}
-            >
-              Accelerate
-            </Button>
+            </Collapse>
           </TableCell>
-        ))}
-      <TableCell>
-        {network && (
-          <Tooltip title="View in your preferred block explorer">
-            <IconButton
-              size="small"
-              onClick={(e) => {
-                e.stopPropagation();
-                // Let parent handle block explorer navigation
-                onClickTransaction?.(tx.txid);
-              }}
-            >
-              <OpenInNew fontSize="small" />
-            </IconButton>
-          </Tooltip>
-        )}
-        {/* Render custom actions if provided */}
-        {renderActions && renderActions(tx)}
-      </TableCell>
-    </TableRow>
+        </TableRow>
+      )}
+    </>
   );
 };
 
@@ -392,6 +442,7 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
   onAccelerateTransaction,
   renderActions,
   showAcceleration = false, // Default to false for backward compatibility
+  expandable = false,
 }) => {
   const [snackbarOpen, setSnackbarOpen] = useState(false);
 
@@ -423,6 +474,8 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
                   key={tx.txid}
                   tx={tx}
                   showAcceleration={showAcceleration}
+                  expandable={expandable}
+                  columnCount={columns.length}
                   network={network}
                   onClickTransaction={onClickTransaction}
                   onAccelerateTransaction={onAccelerateTransaction}

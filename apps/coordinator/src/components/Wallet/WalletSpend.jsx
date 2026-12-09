@@ -40,6 +40,7 @@ import NodeSet from "./NodeSet";
 import OutputsForm from "../ScriptExplorer/OutputsForm";
 import WalletSign from "./WalletSign";
 import TransactionPreview from "./TransactionPreview";
+import { SpendTransactionFlow } from "./TransactionFlow";
 import PSBTImportDropdown from "./PSBTImportDropdown";
 import { bigNumberPropTypes } from "../../proptypes/utils";
 import {
@@ -151,7 +152,6 @@ class WalletSpend extends React.Component {
       updateNode,
       addNode,
       spendingStep,
-      fee,
       feeRate,
       inputs,
       inputsTotalSats,
@@ -204,6 +204,9 @@ class WalletSpend extends React.Component {
           <Grid container>
             {spendingStep === SPEND_STEP_SIGN && (
               <Grid item md={12}>
+                <Box mb={3}>
+                  <SpendTransactionFlow title="What you're signing" />
+                </Box>
                 <Box>
                   <WalletSign />
                 </Box>
@@ -269,8 +272,6 @@ class WalletSpend extends React.Component {
                     changeAddress={changeAddress}
                     changeNode={changeNode}
                     editTransaction={this.showCreate}
-                    fee={fee}
-                    feeRate={feeRate}
                     inputs={inputs}
                     inputsTotalSats={inputsTotalSats}
                     outputs={outputs}
@@ -302,7 +303,6 @@ WalletSpend.propTypes = {
   depositNodes: PropTypes.shape({}),
   enableRBF: PropTypes.bool,
   setRBF: PropTypes.func.isRequired,
-  fee: PropTypes.string.isRequired,
   feeError: PropTypes.string,
   feeRate: PropTypes.string.isRequired,
   feeRateError: PropTypes.string,

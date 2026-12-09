@@ -33,6 +33,8 @@ export interface TransactionTableProps {
   onAccelerateTransaction?: (tx: TransactionT) => void;
   renderActions?: (tx: TransactionT) => React.ReactNode;
   showAcceleration?: boolean; // Add this prop to control acceleration button visibility
+  /** Let rows expand to show the transaction's flow diagram. */
+  expandable?: boolean;
 }
 
 // How our Transaction Table's should look like

@@ -1,8 +1,6 @@
 import React, { useMemo } from "react";
 import PropTypes from "prop-types";
 import { connect, useSelector } from "react-redux";
-import BigNumber from "bignumber.js";
-import { satoshisToBitcoins } from "@caravan/bitcoin";
 import {
   Button,
   Box,
@@ -34,6 +32,7 @@ import {
 } from "../../actions/transactionActions";
 import FingerprintingAnalysis from "../FingerprintingAnalysis";
 import { TransactionAnalysis } from "./TransactionAnalysis";
+import { SpendTransactionFlow } from "./TransactionFlow";
 import { walletFingerprintAnalysis } from "../../utils/privacyUtils";
 
 /**
@@ -195,8 +194,6 @@ class TransactionPreview extends React.Component {
 
   render() {
     const {
-      feeRate,
-      fee,
       inputsTotalSats,
       editTransaction,
       handleSignTransaction,
@@ -229,6 +226,10 @@ class TransactionPreview extends React.Component {
 
         {/* Signature Status Section */}
         <SignatureStatus />
+
+        <Box mb={3}>
+          <SpendTransactionFlow />
+        </Box>
 
         <UnsignedTransaction />
 
@@ -291,21 +292,6 @@ class TransactionPreview extends React.Component {
           </Table>
         </Box>
 
-        <Grid container>
-          <Grid item xs={4}>
-            <h3>Fee</h3>
-            <div>{BigNumber(fee).toFixed(8)} BTC </div>
-          </Grid>
-          <Grid item xs={4}>
-            <h3>Fee Rate</h3>
-            <div>{feeRate} sats/byte</div>
-          </Grid>
-          <Grid item xs={4}>
-            <h3>Total</h3>
-            <div>{satoshisToBitcoins(BigNumber(inputsTotalSats || 0))} BTC</div>
-          </Grid>
-        </Grid>
-
         <Box mt={2}>
           <TransactionAnalysis />
         </Box>
@@ -356,8 +342,6 @@ TransactionPreview.propTypes = {
   }).isRequired,
   changeOutputIndex: PropTypes.number.isRequired,
   editTransaction: PropTypes.func.isRequired,
-  fee: PropTypes.string.isRequired,
-  feeRate: PropTypes.string.isRequired,
   finalizeOutputs: PropTypes.func.isRequired,
   inputs: PropTypes.arrayOf(PropTypes.shape({})).isRequired,
   inputsTotalSats: PropTypes.shape({}).isRequired,

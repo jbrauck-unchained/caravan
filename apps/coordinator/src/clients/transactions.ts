@@ -1,4 +1,9 @@
-import { useQuery, useQueries } from "@tanstack/react-query";
+import {
+  QueryClient,
+  useQuery,
+  useQueries,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { BlockchainClient, TransactionDetails } from "@caravan/clients";
 import { Slice } from "selectors/wallet";
 import { useGetClient } from "hooks/client";
@@ -13,6 +18,7 @@ export const transactionKeys = {
   txWithHex: (txid: string) =>
     [...transactionKeys.all, txid, "withHex"] as const,
   coins: (txid: string) => [...transactionKeys.all, txid, "coins"] as const,
+  flow: (txid: string) => [...transactionKeys.all, txid, "flow"] as const,
   confirmedHistory: () => [...transactionKeys.all, "confirmed"] as const,
   pendingHistory: () => [...transactionKeys.all, "unconfirmed"] as const,
 };
@@ -134,4 +140,90 @@ export const fetchTransactionCoins = async (
     });
   }
   return coins;
+};
+
+/** The output an input spends, or `null` when it could not be looked up. */
+export type Prevout = { valueSats: number; address?: string } | null;
+
+export interface TransactionFlowSource {
+  transaction: TransactionDetails;
+  /** Aligned with `transaction.vin`. */
+  prevouts: Prevout[];
+}
+
+const TRANSACTION_CACHE_TIME = 5 * 60 * 1000;
+const PREVOUT_LOOKUP_CONCURRENCY = 4;
+
+const mapWithConcurrency = async <T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> => {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index]);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, worker),
+  );
+  return results;
+};
+
+/**
+ * Fetch a transaction and the previous outputs its inputs spend, which is
+ * what's needed to show where its value came from.
+ *
+ * Lookups go through the shared `transactionKeys.tx` cache so transactions
+ * already fetched elsewhere aren't requested again. A lookup that fails (for
+ * example a private node without `txindex` asked about someone else's coin)
+ * yields `null` for that input instead of failing the whole request.
+ */
+export const fetchTransactionFlowSource = async (
+  txid: string,
+  client: BlockchainClient,
+  queryClient: QueryClient,
+): Promise<TransactionFlowSource> => {
+  const getTransaction = (id: string) =>
+    queryClient.fetchQuery({
+      queryKey: transactionKeys.tx(id),
+      queryFn: () => fetchTransactionDetails(id, client),
+      staleTime: TRANSACTION_CACHE_TIME,
+    });
+
+  const transaction = await getTransaction(txid);
+  const prevouts = await mapWithConcurrency(
+    transaction.vin,
+    PREVOUT_LOOKUP_CONCURRENCY,
+    async (input): Promise<Prevout> => {
+      try {
+        const output = (await getTransaction(input.txid)).vout[input.vout];
+        if (!output) return null;
+        return {
+          valueSats: Number(bitcoinsToSatoshis(String(output.value))),
+          address: output.scriptPubkeyAddress,
+        };
+      } catch {
+        return null;
+      }
+    },
+  );
+
+  return { transaction, prevouts };
+};
+
+/** Load what the transaction flow diagram needs for a broadcast transaction. */
+export const useTransactionFlowSource = (txid: string) => {
+  const blockchainClient = useGetClient();
+  const queryClient = useQueryClient();
+  return useQuery({
+    queryKey: transactionKeys.flow(txid),
+    queryFn: () =>
+      fetchTransactionFlowSource(txid, blockchainClient, queryClient),
+    enabled: !!blockchainClient && !!txid,
+    staleTime: TRANSACTION_CACHE_TIME,
+  });
 };

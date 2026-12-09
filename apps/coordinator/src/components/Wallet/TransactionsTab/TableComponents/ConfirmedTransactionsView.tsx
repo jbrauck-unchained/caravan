@@ -110,6 +110,7 @@ export const ConfirmedTransactionsView: React.FC<Props> = ({
             sortDirection={sortDirection}
             onSort={handleSort}
             showAcceleration={false} // Don't show acceleration for confirmed txs
+            expandable
             network={network}
             onClickTransaction={onClickTransaction || handleExplorerLinkClick}
           />

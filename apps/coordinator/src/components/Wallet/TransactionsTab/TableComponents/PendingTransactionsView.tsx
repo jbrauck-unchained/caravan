@@ -97,6 +97,7 @@ export const PendingTransactionsView: React.FC<Props> = ({
             onClickTransaction={onClickTransaction}
             onAccelerateTransaction={onAccelerateTransaction}
             showAcceleration={true}
+            expandable
           />
           <PaginationControls
             totalItems={sortedTransactions.length}
