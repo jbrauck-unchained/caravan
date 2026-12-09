@@ -13,7 +13,8 @@
     "build": "tsup src/index.ts --format cjs,esm --dts",
     "dev": "tsup --watch",
     "lint": "eslint src/",
-    "clean": "rm -rf dist"
+    "clean": "rm -rf dist",
+    "test": "vitest run"
   },
   "peerDependencies": {
     "esbuild": "^0.25.3"

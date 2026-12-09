@@ -52,14 +52,18 @@ export const provideNavigator = (options?: { userAgent?: string, language?: stri
     const userAgent = options?.userAgent || 'nodejs';
     const language = options?.language || 'en-US';
 
+    // Bundles are modules, where a top-level `var navigator` is hoisted
+    // and hides the real global for the whole file (so a
+    // `typeof navigator === 'undefined'` guard is always true). Read the
+    // global explicitly so browsers keep their real navigator (and e.g.
+    // `navigator.hid` for Ledger WebHID), and only fall back when there
+    // is none.
     const navigatorText = `
-if (typeof navigator === 'undefined') {
-  var navigator = {
-    userAgent: '${userAgent}',
-    language: '${language}',
-    languages: ['${language}'],
-  }
-}
+var navigator = (typeof globalThis !== 'undefined' && globalThis.navigator) || {
+  userAgent: '${userAgent}',
+  language: '${language}',
+  languages: ['${language}'],
+};
 `;
 
     const navigatorBytes = Uint8Array.from(Array.from(navigatorText, c => c.charCodeAt(0)));
