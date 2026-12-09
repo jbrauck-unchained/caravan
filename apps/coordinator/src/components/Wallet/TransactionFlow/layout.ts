@@ -104,12 +104,20 @@ const resolveWeights = (
   return entries.map((e) => e.valueSats ?? share);
 };
 
+/**
+ * Fold entries past `maxVisible` into a single "+N more" item. Pinned
+ * entries are never folded: on the output side these are payments back to
+ * the wallet (change, or what was received), which matter most when checking
+ * a transaction. Visible entries keep transaction order, with the "+N more"
+ * item after the unpinned ones.
+ */
 const fold = (
   entries: FlowEntry[],
   weights: number[],
   maxVisible: number,
   expanded: boolean,
   side: "input" | "output",
+  isPinned: (entry: FlowEntry) => boolean = () => false,
 ): Item[] => {
   const items: Item[] = entries.map((entry, i) => ({
     id: entry.id,
@@ -120,11 +128,15 @@ const fold = (
   }));
   if (expanded || items.length <= maxVisible) return items;
 
-  const visible = items.slice(0, maxVisible - 1);
-  const rest = items.slice(maxVisible - 1);
+  const pinned = items.filter((item) => isPinned(item.entry as FlowEntry));
+  const foldable = items.filter((item) => !isPinned(item.entry as FlowEntry));
+  const keep = Math.max(1, maxVisible - 1 - pinned.length);
+  if (foldable.length <= keep + 1) return items;
+
+  const rest = foldable.slice(keep);
   const roles = new Set(rest.map((item) => item.role));
   const values = rest.map((item) => item.valueSats);
-  visible.push({
+  const more: Item = {
     id: `${side}-more`,
     role: roles.size === 1 ? rest[0].role : "unknown",
     hiddenCount: rest.length,
@@ -132,8 +144,8 @@ const fold = (
       ? null
       : (values as number[]).reduce((a, b) => a + b, 0),
     weight: rest.reduce((s, item) => s + item.weight, 0),
-  });
-  return visible;
+  };
+  return [...foldable.slice(0, keep), more, ...pinned];
 };
 
 /** Split `total` into bar heights that grow with weight, each ≥ minBand. */
@@ -180,6 +192,7 @@ export function layoutFlow(
     maxVisible,
     expandOutputs,
     "output",
+    (output) => output.role === "wallet" || output.role === "change",
   );
   // The fee is always drawn last and never folded away.
   if (flow.feeSats !== null) {

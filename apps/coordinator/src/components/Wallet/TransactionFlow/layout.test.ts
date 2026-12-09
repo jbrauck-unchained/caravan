@@ -79,18 +79,31 @@ describe("layoutFlow", () => {
       });
     });
 
-    it("marks a folded group of mixed roles as such and never folds the fee", () => {
+    it("never folds payments back to the wallet, or the fee", () => {
       const outputs = layoutFlow(consolidation, {
         maxVisible: 4,
       }).nodes.filter((n) => n.side === "output");
       expect(outputs.map((n) => n.id)).toEqual([
         "out-0",
         "out-1",
-        "out-2",
         "output-more",
+        "out-7",
         "fee",
       ]);
-      expect(outputs[3].role).toBe("unknown");
+      expect(outputs[2]).toMatchObject({ role: "external", hiddenCount: 5 });
+    });
+
+    it("marks a folded group of mixed roles as unknown", () => {
+      const mixed: TransactionFlow = {
+        ...consolidation,
+        inputs: consolidation.inputs.map((input, i) =>
+          i % 2 ? { ...input, role: "external" as const } : input,
+        ),
+      };
+      const inputs = layoutFlow(mixed, { maxVisible: 4 }).nodes.filter(
+        (n) => n.side === "input",
+      );
+      expect(inputs[3]).toMatchObject({ id: "input-more", role: "unknown" });
     });
 
     it("shows everything once expanded", () => {
